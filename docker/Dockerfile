@@ -10,19 +10,25 @@ RUN apt-get update \
     && ln -s /usr/bin/g++-12 /usr/local/bin/g++ \
     && find /var/lib/apt/lists -type f -delete
 
-ENV PATH=/home/chenjingtao/miniconda3/bin:/usr/local/cuda-13.0/bin:${PATH} \
+ARG AE_CONDA_PREFIX=/opt/conda
+ARG AE_PROJECT_PATH=/opt/react
+ARG AE_LEGACY_PROJECT_PATH
+ENV PATH=${AE_CONDA_PREFIX}/bin:/usr/local/cuda-13.0/bin:${PATH} \
     HOME=/root \
     PYTHONDONTWRITEBYTECODE=1 \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
-WORKDIR /home/chenjingtao/hpca_react_ae
+WORKDIR ${AE_PROJECT_PATH}
 COPY toolkits/ /usr/local/
-COPY conda/ /home/chenjingtao/miniconda3/
+COPY conda/ ${AE_CONDA_PREFIX}/
 COPY vgg/ /root/.cache/torch/hub/checkpoints/
 COPY project/ ./
 
 RUN ln -s /usr/local/cuda-12.1 /usr/local/cuda \
-    && ln -s /home/chenjingtao/hpca_react_ae /home/chenjingtao/hpca_artifact_evaluation \
+    && if [[ -n "$AE_LEGACY_PROJECT_PATH" ]]; then \
+        mkdir -p "$(dirname "$AE_LEGACY_PROJECT_PATH")" \
+        && ln -s "$AE_PROJECT_PATH" "$AE_LEGACY_PROJECT_PATH"; \
+    fi \
     && python tools/validate_artifact.py \
     && ./reproduce_all.sh --dry-run > /tmp/ae-dry-run.log \
     && rm -rf runs /tmp/ae-dry-run.log

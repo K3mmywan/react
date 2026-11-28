@@ -10,9 +10,19 @@ reproducing their TABLE IX rows requires substantial memory and runtime.
 
 ## Full reproduction in the supplied image
 
-Load the supplied `react-hpca-ae.tar.gz` with `docker load -i` and run
-`./docker/run.sh` from the host project directory. The image defaults to
-`./reproduce_all.sh`. The image includes Python, Conda and the method environments,
+On the host, clone the repository to get `docker/run.sh`, then pull the image
+and select it for the launcher:
+
+```bash
+git clone https://github.com/K3mmywan/react.git
+cd react
+docker pull cjtkemmy/react:latest
+export AE_IMAGE=cjtkemmy/react:latest
+```
+
+If Docker requires elevated privileges, use `sudo docker pull` and export
+`AE_DOCKER_SUDO=1`. Run `./docker/run.sh` in the same shell to start
+`./reproduce_all.sh` inside the container. The image includes Python, Conda and the method environments,
 the locked third-party checkouts, the compiled REACT codecs, FCGS's `tmc3`,
 and all [checkpoint packages](checkpoints/README.md), including TABLE XII
 Video-only and Texture-only. The datasets are downloaded separately or reused
@@ -46,6 +56,16 @@ Outside the image, follow the [environment](environment/README.md),
 [checkpoint](checkpoints/README.md), and [dataset](datasets/README.md)
 setup guides before evaluating individual rows. TABLE XII can generate a
 missing variant offline from the Vanilla checkpoint.
+
+For a single-row check in a fresh checkout, prepare the relevant dataset
+before invoking the table driver. For example, the following evaluates Truck
+and Train and writes a two-scene average to `runs/tables/table_ix_*/table_ix.csv`:
+
+```bash
+./docker/run.sh python artifact.py dataset --dataset tanksandtemples
+./docker/run.sh python table_ix.py \
+  --dataset tanksandtemples --method react
+```
 
 ## TABLE IX · Performance comparison
 

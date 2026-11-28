@@ -1,19 +1,22 @@
 # REACT Docker image
 
-From the artifact root, load the supplied image and start the full evaluation.
+Clone the repository to get the launcher, then pull the prebuilt image and
+start the full evaluation.
 
 ```bash
-sha256sum -c react-hpca-ae.tar.gz.sha256
-docker load -i react-hpca-ae.tar.gz
+git clone https://github.com/K3mmywan/react.git
+cd react
+docker pull cjtkemmy/react:latest
+export AE_IMAGE=cjtkemmy/react:latest
 ./docker/run.sh
 ```
 
-The image is named `react-hpca-ae:latest`. The launcher uses Docker with the
+The launcher uses Docker with the
 NVIDIA Container Toolkit. It exposes GPU 0 by default, mounts the host
 `runs/` directory for output, and mounts `datasets/data/` for dataset downloads.
 Set `ARTIFACT_DATA_ROOT` to reuse a prepared directory containing the scene
 folders, `AE_GPU` to choose a different GPU, or `AE_DOCKER_SUDO=1` when
-Docker requires sudo.
+Docker requires sudo. In that case use `sudo docker pull` as well.
 
 ```bash
 ARTIFACT_DATA_ROOT=/path/to/scenes ./docker/run.sh python table_xii.py --scene bonsai --variant texture_only
@@ -29,12 +32,20 @@ described in the [environment guide](../environment/README.md) and
 [checkpoint guide](../checkpoints/README.md). The build packages the seven
 prepared Conda environments, the CUDA 12.1 and 13.0 toolkits from `/usr/local/`,
 the compiled codecs, the metric weights, and the model packages for the two
-tables. Use the Conda installation at `/home/chenjingtao/miniconda3` to match
-the prefix embedded in the prepared environments.
+tables. Set `AE_CONDA_ROOT` to the Conda installation used to prepare the
+environments. The build preserves that prefix inside the image.
+
+Keep machine-specific build settings in the Git-ignored `.env.local` at the
+repository root. The build script reads it as a Bash file. If prebuilt codecs
+require a specific project path inside the image, set `AE_PROJECT_PATH`.
+Set `AE_LEGACY_PROJECT_PATH` if the build also needs a compatibility symlink.
+For a distributable image, install `conda-pack` and `patchelf` on the build
+host and run `AE_RELOCATE=1 ./docker/build.sh`. This relocates Conda to
+`/opt/conda` and the project to `/opt/react`.
 
 ```bash
-./docker/build.sh
-./docker/archive.sh
+AE_IMAGE=react-hpca-ae:latest ./docker/build.sh
+AE_IMAGE=react-hpca-ae:latest ./docker/archive.sh
 ```
 
 If some checkouts are stored outside the project, set `AE_VENDOR_ROOT` to

@@ -45,5 +45,6 @@ __pycache__/
 .DS_Store
 
 # Docker build context and exported artifact image
+/.env.local
 /docker/.context.*/
 /react-hpca-ae.tar.gz*

@@ -1,5 +1,9 @@
 # Artifact manifest
 
+The GitHub checkout supplies the host launcher. The prebuilt image
+`cjtkemmy/react:latest` supplies the runtime environments and model packages.
+See the [reviewer setup](README.md#artifact-evaluation-reviewers) for the clone and pull commands.
+
 | Path | Role |
 | --- | --- |
 | `reproduce_all.sh` | Full TABLE IX and TABLE XII reproduction in the prepared artifact image |

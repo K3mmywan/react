@@ -64,10 +64,30 @@ cp -L "$nvtt/libnvtt.so.30205" "$nvtt/LICENSE.TXT" "$app/third_party/.react-buil
 cp -L "${AE_VGG_WEIGHTS:-$HOME/.cache/torch/hub/checkpoints/vgg16-397923af.pth}" "$context/vgg/vgg16-397923af.pth"
 
 echo "Staging Conda and the seven method environments"
-copy_tree "$conda_root" "$context/conda" "${filters[@]}" --exclude=/pkgs --exclude=/envs --exclude='/.condarc*'
-for env in gs lightgaussian rdo_3dgs compact3dgs fcgs c3dgs react; do
-    copy_tree "$conda_root/envs/$env" "$context/conda/envs/$env" "${filters[@]}"
-done
+envs=(gs lightgaussian rdo_3dgs compact3dgs fcgs c3dgs react)
+if [[ "${AE_RELOCATE:-0}" == 1 ]]; then
+    pack_env() {
+        local source=$1 output=$2 prefix=$3
+        echo "Relocating ${source##*/} to $prefix"
+        conda-pack --prefix "$source" --dest-prefix "$prefix" \
+            --format no-archive --output "$output" \
+            --exclude '.condarc*' --exclude '*/__pycache__/*'
+    }
+    pack_env "$conda_root" "$context/conda" "$AE_CONDA_PREFIX"
+    for env in "${envs[@]}"; do
+        pack_env "$conda_root/envs/$env" "$context/conda/envs/$env" "$AE_CONDA_PREFIX/envs/$env"
+    done
+    # Replace the encoder's build-machine runpath on an independent copy.
+    bc_tool="$app/third_party/REACT/gaussian-splatting/tmu_sh/nvtt_bc6h_tool"
+    cp -p "$bc_tool" "$bc_tool.relocated"
+    patchelf --set-rpath '$ORIGIN/../../../.react-build-deps/nvtt-3.2.5' "$bc_tool.relocated"
+    mv "$bc_tool.relocated" "$bc_tool"
+else
+    copy_tree "$conda_root" "$context/conda" "${filters[@]}" --exclude=/pkgs --exclude=/envs --exclude='/.condarc*'
+    for env in "${envs[@]}"; do
+        copy_tree "$conda_root/envs/$env" "$context/conda/envs/$env" "${filters[@]}"
+    done
+fi
 
 echo "Staging the CUDA toolkits"
 for version in 12.1 13.0; do
