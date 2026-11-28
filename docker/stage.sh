@@ -84,6 +84,10 @@ if [[ "${AE_RELOCATE:-0}" == 1 ]]; then
     cp -p "$bc_tool" "$bc_tool.relocated"
     patchelf --set-rpath '$ORIGIN/../../../.react-build-deps/nvtt-3.2.5' "$bc_tool.relocated"
     mv "$bc_tool.relocated" "$bc_tool"
+    # Generated build descriptions are unnecessary for the bundled codecs.
+    find "$app/third_party/REACT/video_codec_build" -type d -name CMakeFiles -prune -exec sh -c 'for dir do find "$dir" -depth -delete; done' sh {} +
+    find "$app/third_party/REACT/video_codec_build" -type f \
+        \( -name Makefile -o -name cmake_install.cmake -o -name CMakeCache.txt \) -delete
 
     # Strip source-machine paths from provenance records without editing the
     # original environments or checkpoints hard-linked into the context.
@@ -101,6 +105,7 @@ mappings = (
 )
 records = chain(
     (app / "checkpoints").rglob("*.json"),
+    (app / "third_party").rglob("SOURCES.txt"),
     conda.glob("conda-meta/*"),
     conda.glob("envs/*/conda-meta/*"),
     conda.rglob("direct_url.json"),
