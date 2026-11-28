@@ -70,9 +70,19 @@ if [[ "${AE_RELOCATE:-0}" == 1 ]]; then
         local source=$1 output=$2 prefix=$3
         echo "Relocating ${source##*/} to $prefix"
         # The pinned metrics stack replaces some Conda files through pip.
-        conda-pack --prefix "$source" --dest-prefix "$prefix" \
-            --format no-archive --output "$output" --ignore-missing-files \
-            --exclude '.condarc*' --exclude '*/__pycache__/*'
+        local options=(--prefix "$source" --dest-prefix "$prefix"
+                       --ignore-missing-files --exclude '.condarc*' --exclude '*/__pycache__/*')
+        conda-pack "${options[@]}" --format no-archive --output "$output"
+        if [[ ! -s "$output/conda-meta/history" || ! -x "$output/bin/python" ]]; then
+            echo "Retrying incomplete directory pack as a tar archive"
+            find "$output" -depth -delete
+            mkdir -p "$output"
+            conda-pack "${options[@]}" --format tar --output "$output.tar"
+            tar -xf "$output.tar" -C "$output"
+            unlink "$output.tar"
+        fi
+        test -s "$output/conda-meta/history"
+        test -x "$output/bin/python"
     }
     pack_env "$conda_root" "$context/conda" "$AE_CONDA_PREFIX"
     mkdir -p "$context/conda/envs"
