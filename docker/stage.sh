@@ -78,6 +78,13 @@ if [[ "${AE_RELOCATE:-0}" == 1 ]]; then
     mkdir -p "$context/conda/envs"
     for env in "${envs[@]}"; do
         pack_env "$conda_root/envs/$env" "$context/conda/envs/$env" "$AE_CONDA_PREFIX/envs/$env"
+        # conda-pack otherwise mixes the cached Pillow build with the pinned
+        # pip installation that the evaluation workers use.
+        for site in "$conda_root/envs/$env"/lib/python*/site-packages; do
+            [[ -L "${site%/site-packages}" || ! -d "$site/PIL" ]] && continue
+            relative=${site#"$conda_root/"}
+            copy_tree "$site/PIL" "$context/conda/$relative/PIL" "${filters[@]}" --delete
+        done
     done
     # Replace the encoder's build-machine runpath on an independent copy.
     bc_tool="$app/third_party/REACT/gaussian-splatting/tmu_sh/nvtt_bc6h_tool"
