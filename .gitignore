@@ -1,0 +1,49 @@
+# Local experiments, backups, and generated results
+backup/
+backups/
+runs/
+/20261113/
+/tmp/
+/ref_ix.csv
+/ref_xii.csv
+
+# Local paper and appendix files
+*.pdf
+*.tex
+
+*.log
+*.bak
+*~
+\#*\#
+
+# Downloaded models, datasets, and metric weights
+/checkpoints/*
+!/checkpoints/README.md
+!/checkpoints/install_pretrained.py
+/datasets/data/
+/assets/metric_weights/
+
+# Generated third-party checkouts and build dependencies
+/third_party/*/
+!/third_party/patches/
+
+# Build and Python caches
+build/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.so
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+
+# Docker build context and exported artifact image
+/docker/.context.*/
+/react-hpca-ae.tar.gz*

@@ -1,0 +1,1048 @@
+diff --git a/environment.yml b/environment.yml
+index cc6332d..b34f774 100755
+--- a/environment.yml
++++ b/environment.yml
+@@ -1,19 +1,17 @@
+ name: lightgaussian
+ channels:
+-  - pytorch
+   - conda-forge
+   - defaults
+ dependencies:
+-  - cudatoolkit=11.6
+-  - plyfile=0.8.1
+-  - python=3.9
+-  - pip=22.3.1
+-  - pytorch=1.12.1
+-  - torchaudio=0.12.1
+-  - torchvision=0.13.1
+-  - setuptools=69.5.1
++  - python=3.10
++  - pip
++  - setuptools
+   - tqdm
+   - icecream
++  - plyfile=0.8.1
++  - ninja
+   - pip:
+-    - submodules/compress-diff-gaussian-rasterization
+-    - submodules/simple-knn
++      - --index-url https://download.pytorch.org/whl/cu130
++      - torch==2.10.0
++      - torchvision==0.25.0
++      - torchaudio==2.10.0
+diff --git a/gaussian_renderer/__init__.py b/gaussian_renderer/__init__.py
+index 45deb67..9a39825 100755
+--- a/gaussian_renderer/__init__.py
++++ b/gaussian_renderer/__init__.py
+@@ -14,6 +14,7 @@ import math
+ from diff_gaussian_rasterization import (
+     GaussianRasterizationSettings,
+     GaussianRasterizer,
++    rasterize_gaussians_vq_stream,
+ )
+ from scene.gaussian_model import GaussianModel
+ from utils.sh_utils import eval_sh
+@@ -33,23 +34,31 @@ def render(
+     Background tensor (bg_color) must be on GPU!
+     """
+ 
+-    # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
+-    screenspace_points = (
+-        torch.zeros_like(
+-            pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda"
++    streaming_vq = pc.is_vq_streaming
++    if streaming_vq:
++        if torch.is_grad_enabled():
++            raise RuntimeError("VQ streaming is inference-only; call render under torch.no_grad()")
++        if pipe.convert_SHs_python or pipe.compute_cov3D_python:
++            raise RuntimeError("VQ streaming requires CUDA SH conversion and CUDA covariance computation")
++        screenspace_points = None
++    else:
++        # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
++        screenspace_points = (
++            torch.zeros_like(
++                pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda"
++            )
++            + 0
+         )
+-        + 0
+-    )
+-    try:
+-        screenspace_points.retain_grad()
+-    except:
+-        pass
++        try:
++            screenspace_points.retain_grad()
++        except:
++            pass
+ 
+     # Set up rasterization configuration
+     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+ 
+-    raster_settings = GaussianRasterizationSettings(
++    raster_kwargs = dict(
+         image_height=int(viewpoint_camera.image_height),
+         image_width=int(viewpoint_camera.image_width),
+         tanfovx=tanfovx,
+@@ -62,8 +71,24 @@ def render(
+         campos=viewpoint_camera.camera_center,
+         prefiltered=False,
+         debug=pipe.debug,
+-        f_count=False,
+     )
++    # Some local rasterizer builds predate LightGaussian's optional f_count
++    # instrumentation field.  Keep rendering compatible with both ABIs.
++    settings_fields = getattr(GaussianRasterizationSettings, "_fields", ())
++    if "f_count" in settings_fields:
++        raster_kwargs["f_count"] = False
++    if "antialiasing" in settings_fields:
++        raster_kwargs["antialiasing"] = False
++    raster_settings = GaussianRasterizationSettings(**raster_kwargs)
++
++    if streaming_vq:
++        rendered_image, radii, _ = rasterize_gaussians_vq_stream(pc._vq_stream, raster_settings)
++        return {
++            "render": rendered_image,
++            "viewspace_points": None,
++            "visibility_filter": radii > 0,
++            "radii": radii,
++        }
+ 
+     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
+ 
+diff --git a/prune_finetune.py b/prune_finetune.py
+index 44cbd66..b91a4c5 100755
+--- a/prune_finetune.py
++++ b/prune_finetune.py
+@@ -69,7 +69,7 @@ def training(
+     scene = Scene(dataset, gaussians)
+     if checkpoint:
+         gaussians.training_setup(opt)
+-        (model_params, first_iter) = torch.load(checkpoint)
++        (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
+         gaussians.restore(model_params, opt)
+     elif args.start_pointcloud:
+         gaussians.load_ply(args.start_pointcloud)
+diff --git a/render.py b/render.py
+index 8df1390..c44c5e0 100755
+--- a/render.py
++++ b/render.py
+@@ -9,7 +9,9 @@
+ # For inquiries contact  george.drettakis@inria.fr
+ #
+ 
++import time
+ import torch
++import numpy as np
+ from scene import Scene
+ import os
+ from tqdm import tqdm
+@@ -22,22 +24,88 @@ from arguments import ModelParams, PipelineParams, get_combined_args
+ from gaussian_renderer import GaussianModel
+ 
+ 
+-def render_set(model_path, name, iteration, views, gaussians, pipeline, background):
+-    render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "renders")
+-    gts_path = os.path.join(model_path, name, "ours_{}".format(iteration), "gt")
++def _sync_cuda():
++    if torch.cuda.is_available():
++        torch.cuda.synchronize()
++
++
++def render_set(
++    model_path,
++    name,
++    iteration,
++    views,
++    gaussians,
++    pipeline,
++    background,
++    profile_latency=False,
++    profile_first_view_only=False,
++    profile_warmup=5,
++    profile_repeat=20,
++    output_tag="",
++):
++    method_name = "ours_{}{}".format(iteration, output_tag)
++    render_path = os.path.join(model_path, name, method_name, "renders")
++    gts_path = os.path.join(model_path, name, method_name, "gt")
+ 
+     makedirs(render_path, exist_ok=True)
+     makedirs(gts_path, exist_ok=True)
++    profile = {}
+ 
+     for idx, view in enumerate(tqdm(views, desc="Rendering progress")):
+-        rendering = render(view, gaussians, pipeline, background)["render"]
++        if profile_latency and name == "test" and idx == 0 and profile_repeat > 0:
++            # Warmup renders to remove one-time kernel launch and cache effects.
++            for _ in range(profile_warmup):
++                _ = render(view, gaussians, pipeline, background)["render"]
++            _sync_cuda()
++
++            render_times = []
++            rendering = None
++            for _ in range(profile_repeat):
++                _sync_cuda()
++                render_start = time.perf_counter()
++                rendering = render(view, gaussians, pipeline, background)["render"]
++                _sync_cuda()
++                render_end = time.perf_counter()
++                render_times.append(render_end - render_start)
++
++            times = np.array(render_times, dtype=np.float64)
++            profile["hot_test_render_mean_s"] = float(times.mean())
++            profile["hot_test_render_std_s"] = float(times.std())
++            profile["hot_test_render_p50_s"] = float(np.percentile(times, 50))
++            profile["hot_test_render_min_s"] = float(times.min())
++            profile["hot_test_render_max_s"] = float(times.max())
++            profile["hot_test_render_n"] = int(profile_repeat)
++            profile["hot_test_render_warmup_n"] = int(profile_warmup)
++            # Backward-compatible key: use hot mean when repeat profiling is enabled.
++            profile["first_test_render_s"] = profile["hot_test_render_mean_s"]
++        else:
++            if profile_latency and name == "test" and idx == 0:
++                _sync_cuda()
++                render_start = time.perf_counter()
++            rendering = render(view, gaussians, pipeline, background)["render"]
++            if profile_latency and name == "test" and idx == 0:
++                _sync_cuda()
++                render_end = time.perf_counter()
++                profile["first_test_render_s"] = render_end - render_start
++
+         gt = view.original_image[0:3, :, :]
++
++        if profile_latency and name == "test" and idx == 0:
++            save_start = time.perf_counter()
+         torchvision.utils.save_image(
+             rendering, os.path.join(render_path, "{0:05d}".format(idx) + ".png")
+         )
+         torchvision.utils.save_image(
+             gt, os.path.join(gts_path, "{0:05d}".format(idx) + ".png")
+         )
++        if profile_latency and name == "test" and idx == 0:
++            _sync_cuda()
++            save_end = time.perf_counter()
++            profile["first_test_save_s"] = save_end - save_start
++            if profile_first_view_only:
++                break
++
++    return profile
+ 
+ 
+ def render_sets(
+@@ -47,15 +115,38 @@ def render_sets(
+     skip_train: bool,
+     skip_test: bool,
+     load_vq: bool, 
++    load_vq_stream: bool,
++    vq_stream_batch_size: int,
++    profile_latency: bool,
++    profile_first_view_only: bool,
++    profile_warmup: int,
++    profile_repeat: int,
++    output_tag: str,
+ ):
+     with torch.no_grad():
++        profile_report = {}
++        if profile_latency:
++            _sync_cuda()
++            total_start = time.perf_counter()
++
+         gaussians = GaussianModel(dataset.sh_degree)
+-        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False, load_vq= load_vq)
++        if profile_latency:
++            _sync_cuda()
++            scene_start = time.perf_counter()
++        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False,
++                      load_vq=load_vq, load_vq_stream=load_vq_stream,
++                      vq_stream_batch_size=vq_stream_batch_size)
++        if profile_latency:
++            _sync_cuda()
++            scene_end = time.perf_counter()
++            profile_report["scene_init_s"] = scene_end - scene_start
++
+         bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
+         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
++        first_test_profile = {}
+ 
+         if not skip_train:
+-            render_set(
++            _ = render_set(
+                 dataset.model_path,
+                 "train",
+                 scene.loaded_iter,
+@@ -63,10 +154,15 @@ def render_sets(
+                 gaussians,
+                 pipeline,
+                 background,
++                profile_latency=profile_latency,
++                profile_first_view_only=False,
++                profile_warmup=0,
++                profile_repeat=0,
++                output_tag=output_tag,
+             )
+ 
+         if not skip_test:
+-            render_set(
++            first_test_profile = render_set(
+                 dataset.model_path,
+                 "test",
+                 scene.loaded_iter,
+@@ -74,8 +170,49 @@ def render_sets(
+                 gaussians,
+                 pipeline,
+                 background,
++                profile_latency=profile_latency,
++                profile_first_view_only=profile_first_view_only,
++                profile_warmup=profile_warmup,
++                profile_repeat=profile_repeat,
++                output_tag=output_tag,
+             )
+ 
++        if profile_latency:
++            _sync_cuda()
++            total_end = time.perf_counter()
++            load_vq_profile = getattr(gaussians, "_load_vq_profile", {})
++            decode_to_first = None
++            if load_vq_profile and "first_test_render_s" in first_test_profile:
++                decode_to_first = load_vq_profile["load_vq_total_s"] + first_test_profile["first_test_render_s"]
++
++            print("\n================ Latency Profile (seconds) ================")
++            if load_vq_profile:
++                print(f"decode_stage_s           : {load_vq_profile.get('decode_stage_s', 0.0):.6f}")
++                print(f"gpu_to_cpu_s             : {load_vq_profile.get('gpu_to_cpu_s', 0.0):.6f}")
++                print(f"cpu_reshape_s            : {load_vq_profile.get('cpu_reshape_s', 0.0):.6f}")
++                print(f"cpu_to_gpu_param_s       : {load_vq_profile.get('cpu_to_gpu_param_s', 0.0):.6f}")
++                print(f"load_vq_total_s          : {load_vq_profile.get('load_vq_total_s', 0.0):.6f}")
++            else:
++                print("load_vq_profile          : N/A (did you pass --load_vq?)")
++
++            print(f"scene_init_s             : {profile_report.get('scene_init_s', 0.0):.6f}")
++            print(f"first_test_render_s      : {first_test_profile.get('first_test_render_s', 0.0):.6f}")
++            print(f"first_test_save_s        : {first_test_profile.get('first_test_save_s', 0.0):.6f}")
++            if "hot_test_render_mean_s" in first_test_profile:
++                print(
++                    f"hot_test_render_stats    : n={first_test_profile.get('hot_test_render_n', 0)}, "
++                    f"warmup={first_test_profile.get('hot_test_render_warmup_n', 0)}, "
++                    f"mean={first_test_profile.get('hot_test_render_mean_s', 0.0):.6f}, "
++                    f"std={first_test_profile.get('hot_test_render_std_s', 0.0):.6f}, "
++                    f"p50={first_test_profile.get('hot_test_render_p50_s', 0.0):.6f}, "
++                    f"min={first_test_profile.get('hot_test_render_min_s', 0.0):.6f}, "
++                    f"max={first_test_profile.get('hot_test_render_max_s', 0.0):.6f}"
++                )
++            if decode_to_first is not None:
++                print(f"decode_to_first_render_s : {decode_to_first:.6f}")
++            print(f"script_total_s           : {total_end - total_start:.6f}")
++            print("==========================================================\n")
++
+ 
+ if __name__ == "__main__":
+     # Set up command line argument parser
+@@ -86,6 +223,14 @@ if __name__ == "__main__":
+     parser.add_argument("--skip_train", action="store_true")
+     parser.add_argument("--skip_test", action="store_true")
+     parser.add_argument("--load_vq", action="store_true")
++    parser.add_argument("--load_vq_stream", action="store_true")
++    parser.add_argument("--vq_stream_batch_size", type=int, default=262144)
++    parser.add_argument("--profile_latency", action="store_true")
++    parser.add_argument("--profile_first_view_only", action="store_true")
++    parser.add_argument("--profile_warmup", type=int, default=5)
++    parser.add_argument("--profile_repeat", type=int, default=20)
++    parser.add_argument("--output_tag", type=str, default="",
++                        help="Suffix for the output method directory, e.g. _vq_stream_b8192")
+     parser.add_argument("--quiet", action="store_true")
+     args = get_combined_args(parser)
+     print("Rendering " + args.model_path)
+@@ -99,5 +244,12 @@ if __name__ == "__main__":
+         pipeline.extract(args),
+         args.skip_train,
+         args.skip_test,
+-        args.load_vq
++        args.load_vq,
++        args.load_vq_stream,
++        args.vq_stream_batch_size,
++        args.profile_latency,
++        args.profile_first_view_only,
++        args.profile_warmup,
++        args.profile_repeat,
++        args.output_tag,
+     )
+diff --git a/render_video.py b/render_video.py
+index 15d6e7b..0707f1b 100755
+--- a/render_video.py
++++ b/render_video.py
+@@ -140,7 +140,9 @@ def gaussian_render(model_path, iteration, views, gaussians, pipeline, backgroun
+ def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, skip_train : bool, skip_test : bool, video: bool, circular:bool, radius: float, args):
+     with torch.no_grad():
+         gaussians = GaussianModel(dataset.sh_degree)
+-        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False, load_vq= args.load_vq)
++        scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False,
++                      load_vq=args.load_vq, load_vq_stream=args.load_vq_stream,
++                      vq_stream_batch_size=args.vq_stream_batch_size)
+         bg_color = [1,1,1] if dataset.white_background else [0, 0, 0]
+         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+ 
+@@ -176,10 +178,12 @@ if __name__ == "__main__":
+     parser.add_argument("--mean", default=0, type=float)
+     parser.add_argument("--std", default=0.03, type=float)
+     parser.add_argument("--load_vq", action="store_true")
++    parser.add_argument("--load_vq_stream", action="store_true")
++    parser.add_argument("--vq_stream_batch_size", type=int, default=262144)
+     args = get_combined_args(parser)
+     print("Rendering " + args.model_path)
+ 
+     # Initialize system state (RNG)
+     safe_state(args.quiet)
+ 
+-    render_sets(model.extract(args), args.iteration, pipeline.extract(args), args.skip_train, args.skip_test, args.video, args.circular, args.radius, args)
+\ No newline at end of file
++    render_sets(model.extract(args), args.iteration, pipeline.extract(args), args.skip_train, args.skip_test, args.video, args.circular, args.radius, args)
+diff --git a/scene/__init__.py b/scene/__init__.py
+index ceb6830..a722ab0 100755
+--- a/scene/__init__.py
++++ b/scene/__init__.py
+@@ -30,7 +30,9 @@ class Scene:
+         shuffle=True,
+         resolution_scales=[1.0],
+         new_sh=0,
+-        load_vq=False
++        load_vq=False,
++        load_vq_stream=False,
++        vq_stream_batch_size=262144,
+     ):
+         """b
+         :param path: Path to colmap scene main folder.
+@@ -38,6 +40,8 @@ class Scene:
+         self.model_path = args.model_path
+         self.loaded_iter = None
+         self.gaussians = gaussians
++        if load_vq and load_vq_stream:
++            raise ValueError("choose either load_vq or load_vq_stream, not both")
+ 
+         if load_iteration:
+             if load_iteration == -1:
+@@ -99,7 +103,9 @@ class Scene:
+             self.test_cameras[resolution_scale] = cameraList_from_camInfos(
+                 scene_info.test_cameras, resolution_scale, args
+             )
+-        if load_vq:
++        if load_vq_stream:
++            self.gaussians.load_vq_stream(self.model_path, batch_size=vq_stream_batch_size)
++        elif load_vq:
+             self.gaussians.load_vq(self.model_path)
+             
+         elif new_sh != 0 and self.loaded_iter:
+diff --git a/scene/cameras.py b/scene/cameras.py
+index 668dd9e..bce7658 100755
+--- a/scene/cameras.py
++++ b/scene/cameras.py
+@@ -30,6 +30,9 @@ class Camera(nn.Module):
+         trans=np.array([0.0, 0.0, 0.0]),
+         scale=1.0,
+         data_device="cuda",
++        keep_gt_on_cpu=False,
++        image_width=None,
++        image_height=None,
+     ):
+         super(Camera, self).__init__()
+ 
+@@ -50,16 +53,24 @@ class Camera(nn.Module):
+             )
+             self.data_device = torch.device("cuda")
+ 
+-        self.original_image = image.clamp(0.0, 1.0).to(self.data_device)
+-        self.image_width = self.original_image.shape[2]
+-        self.image_height = self.original_image.shape[1]
+-
+-        if gt_alpha_mask is not None:
+-            self.original_image *= gt_alpha_mask.to(self.data_device)
++        # Inference benchmarks only require image dimensions.  image=None is
++        # deliberately GT-free: it neither decodes pixels nor allocates masks.
++        self.gt_image_device = torch.device("cpu") if keep_gt_on_cpu else self.data_device
++        self.original_image = None
++        if image is None:
++            if image_width is None or image_height is None:
++                raise ValueError("image_width/image_height are required without GT image")
++            self.image_width, self.image_height = int(image_width), int(image_height)
+         else:
+-            self.original_image *= torch.ones(
+-                (1, self.image_height, self.image_width), device=self.data_device
+-            )
++            self.original_image = image.clamp(0.0, 1.0).to(self.gt_image_device)
++            self.image_width = self.original_image.shape[2]
++            self.image_height = self.original_image.shape[1]
++            if gt_alpha_mask is not None:
++                self.original_image *= gt_alpha_mask.to(self.gt_image_device)
++            else:
++                self.original_image *= torch.ones(
++                    (1, self.image_height, self.image_width), device=self.gt_image_device
++                )
+ 
+         self.zfar = 100.0
+         self.znear = 0.01
+diff --git a/scene/gaussian_model.py b/scene/gaussian_model.py
+index 1806a56..41672e4 100755
+--- a/scene/gaussian_model.py
++++ b/scene/gaussian_model.py
+@@ -9,6 +9,8 @@
+ # For inquiries contact  george.drettakis@inria.fr
+ #
+ 
++import json
++import time
+ import torch
+ import numpy as np
+ from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
+@@ -25,6 +27,11 @@ from vectree.utils import load_vqgaussian, write_ply_data
+ 
+ 
+ class GaussianModel:
++    @staticmethod
++    def _sync_cuda():
++        if torch.cuda.is_available():
++            torch.cuda.synchronize()
++
+     def setup_functions(self):
+         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
+             L = build_scaling_rotation(scaling_modifier * scaling, rotation)
+@@ -57,6 +64,8 @@ class GaussianModel:
+         self.optimizer = None
+         self.percent_dense = 0
+         self.spatial_lr_scale = 0
++        self._load_vq_profile = {}
++        self._vq_stream = None
+         self.setup_functions()
+ 
+     def capture(self):
+@@ -419,7 +428,29 @@ class GaussianModel:
+         
+     def load_vq(self, path):
+         # can't load from zip folder
+-        dequantized_feats = load_vqgaussian(os.path.join(path,'extreme_saving')).cpu().numpy()
++        profile = {}
++
++        self._sync_cuda()
++        total_start = time.perf_counter()
++
++        decode_start = time.perf_counter()
++        dequant_profile = {}
++        dequantized_feats_gpu = load_vqgaussian(
++            os.path.join(path, 'extreme_saving'), timings_out=dequant_profile
++        )
++        self._sync_cuda()
++        decode_end = time.perf_counter()
++        profile["decode_stage_s"] = decode_end - decode_start
++
++        gpu_to_cpu_start = time.perf_counter()
++        dequantized_feats = dequantized_feats_gpu.cpu().numpy()
++        self._sync_cuda()
++        gpu_to_cpu_end = time.perf_counter()
++        profile["gpu_to_cpu_s"] = gpu_to_cpu_end - gpu_to_cpu_start
++
++        del dequantized_feats_gpu
++
++        cpu_reshape_start = time.perf_counter()
+         sh_dim = 3*(self.max_sh_degree + 1) ** 2 - 3 
+         self.active_sh_degree = self.max_sh_degree
+         # ic("in load_vq")
+@@ -432,7 +463,10 @@ class GaussianModel:
+         
+         extra_f_names = dequantized_feats[:, 9:9+sh_dim]
+         extra_f_names = extra_f_names.reshape((features_dc.shape[0],3,sh_dim//3))
++        cpu_reshape_end = time.perf_counter()
++        profile["cpu_reshape_s"] = cpu_reshape_end - cpu_reshape_start
+         
++        cpu_to_gpu_param_start = time.perf_counter()
+         self._xyz = nn.Parameter(
+             torch.tensor(dequantized_feats[:, 0:3], dtype=torch.float, device="cuda").requires_grad_(True)
+         ) 
+@@ -459,6 +493,208 @@ class GaussianModel:
+         self._rotation = nn.Parameter(
+             torch.tensor(dequantized_feats[:,-4:], dtype=torch.float, device="cuda").requires_grad_(True)
+         )
++        self._sync_cuda()
++        cpu_to_gpu_param_end = time.perf_counter()
++        profile["cpu_to_gpu_param_s"] = cpu_to_gpu_param_end - cpu_to_gpu_param_start
++
++        total_end = time.perf_counter()
++        profile["load_vq_total_s"] = total_end - total_start
++        profile.update({f"dequant_{name}_s": value for name, value in dequant_profile.items()})
++        self._load_vq_profile = profile
++
++    @property
++    def is_vq_streaming(self):
++        return self._vq_stream is not None
++
++    def load_vq_stream(self, path, batch_size=262144):
++        """Load an ``extreme_saving`` VQ model without materializing CUDA parameters.
++
++        The compressed tensors remain CPU-resident.  Their rows are decoded in
++        ascending Gaussian order by the CUDA extension immediately before the
++        batch-local preprocessing kernel runs.  This is inference-only.
++        """
++        if batch_size <= 0:
++            raise ValueError("batch_size must be positive")
++        root = os.path.join(path, "extreme_saving")
++        total_start = time.perf_counter()
++
++        def load_array(name, key="arr_0", allow_pickle=False):
++            with np.load(os.path.join(root, name), allow_pickle=allow_pickle) as archive:
++                return archive[key]
++
++        metadata = load_array("metadata.npz", key="metadata", allow_pickle=True).item()
++        count = int(metadata["input_pc_num"])
++        codebook_size = int(metadata["codebook_size"])
++        codebook_dim = int(metadata["codebook_dim"])
++        expected_dim = 3 * (self.max_sh_degree + 1) ** 2
++        if codebook_dim != expected_dim:
++            raise ValueError(
++                f"streaming decoder expects {expected_dim} SH values for degree "
++                f"{self.max_sh_degree}, archive contains {codebook_dim}"
++            )
++
++        decode_start = time.perf_counter()
++        mask = np.unpackbits(load_array("non_vq_mask.npz"))[:count].astype(np.bool_, copy=False)
++        vq_count = int((~mask).sum())
++        index_bits = int(np.log2(codebook_size))
++        packed_bits = np.unpackbits(load_array("vq_indexs.npz"))[:vq_count * index_bits]
++        if packed_bits.size != vq_count * index_bits:
++            raise ValueError("truncated VQ index stream")
++        index_weights = (1 << np.arange(index_bits - 1, -1, -1, dtype=np.int64))
++        indices = (packed_bits.reshape(vq_count, index_bits).astype(np.int64) * index_weights).sum(axis=1)
++        codebook = np.ascontiguousarray(load_array("codebook.npz"), dtype=np.float32)
++        non_vq_feats = np.ascontiguousarray(load_array("non_vq_feats.npz"), dtype=np.float32)
++        xyz = np.ascontiguousarray(load_array("xyz.npz"), dtype=np.float32)
++        raw_other = np.ascontiguousarray(load_array("other_attribute.npz"), dtype=np.float32)
++        if codebook.shape != (codebook_size, expected_dim):
++            raise ValueError(f"unexpected codebook shape {codebook.shape}")
++        if vq_count and (indices.min() < 0 or indices.max() >= codebook_size):
++            raise ValueError("VQ index outside codebook range")
++        if non_vq_feats.shape != (int(mask.sum()), expected_dim):
++            raise ValueError(f"unexpected non-VQ SH shape {non_vq_feats.shape}")
++        if xyz.shape != (count, 3) or raw_other.shape != (count, 8):
++            raise ValueError(f"unexpected xyz/attribute shapes {xyz.shape}, {raw_other.shape}")
++
++        # torch.from_numpy keeps the arrays CPU-resident without an additional
++        # copy.  The extension writes decoded data into its own pinned buffers.
++        self._vq_stream = {
++            "non_vq_mask": torch.from_numpy(np.ascontiguousarray(mask)),
++            "vq_indices": torch.from_numpy(np.ascontiguousarray(indices, dtype=np.int64)),
++            "codebook": torch.from_numpy(codebook),
++            "non_vq_feats": torch.from_numpy(non_vq_feats),
++            "xyz": torch.from_numpy(xyz),
++            "raw_other": torch.from_numpy(raw_other),
++            "batch_size": int(batch_size),
++        }
++        self.active_sh_degree = self.max_sh_degree
++        self._xyz = self._features_dc = self._features_rest = torch.empty(0)
++        self._opacity = self._scaling = self._rotation = torch.empty(0)
++        self._load_vq_profile = {
++            "load_vq_stream_total_s": time.perf_counter() - total_start,
++            "decode_metadata_and_cpu_source_s": time.perf_counter() - decode_start,
++            "gaussian_count": count,
++            "batch_size": int(batch_size),
++            "compressed_cpu_bytes": sum(t.numel() * t.element_size() for t in self._vq_stream.values() if isinstance(t, torch.Tensor)),
++        }
++
++    @staticmethod
++    def _unpack_clm_vq_indices(path, count, bits):
++        """Decode CLM-GS's big-endian bit-packed VQ index stream."""
++        raw = np.fromfile(path, dtype=np.uint8)
++        values = np.unpackbits(raw, bitorder="big")[: count * bits]
++        if values.size != count * bits:
++            raise ValueError(f"truncated VQ index stream: {path}")
++        weights = (1 << np.arange(bits - 1, -1, -1, dtype=np.uint16))
++        return (values.reshape(count, bits).astype(np.uint16) * weights).sum(axis=1, dtype=np.uint16)
++
++    def load_clm_vq_bundle(self, path, chunk_size=262144):
++        """Load a CLM-GS LightGaussian-style VQ bundle for native rendering.
++
++        The compressed bundle keeps Gaussian order and encodes the 48 SH values
++        plus, optionally, the eight opacity/scaling/rotation values.  Decoding
++        is chunked on CPU and uploads directly into the final GPU parameter
++        storage, avoiding CLM-GS decoded tensor caches and preserving the
++        standard LightGaussian rasterization path.
++        """
++        root = os.fspath(path)
++        manifest_path = os.path.join(root, "manifest.json")
++        with open(manifest_path, "r", encoding="utf-8") as handle:
++            manifest = json.load(handle)
++        if manifest.get("format") != "clm-gs-lightgaussian-vq":
++            raise ValueError(f"unsupported CLM VQ bundle: {manifest_path}")
++
++        profile = {}
++        total_start = time.perf_counter()
++        count = int(manifest["count"])
++        files = manifest["files"]
++        vq_meta = manifest["vq"]
++        attributes_meta = manifest["attributes"]
++
++        decode_start = time.perf_counter()
++        sh_mask = np.unpackbits(
++            np.fromfile(os.path.join(root, files["non_vq_mask"]), dtype=np.uint8), bitorder="big"
++        )[:count].astype(bool, copy=False)
++        sh_non_vq = np.load(os.path.join(root, files["non_vq_sh"]), mmap_mode="r")
++        sh_codebook = np.load(os.path.join(root, files["codebook"]), mmap_mode="r")
++        sh_indices = self._unpack_clm_vq_indices(
++            os.path.join(root, files["vq_indices"]), int(vq_meta["vq_count"]), int(vq_meta["index_bits"])
++        )
++        xyz = np.load(os.path.join(root, files["xyz"]), mmap_mode="r")
++        other_codec = attributes_meta.get("other_codec", "fp16")
++        if other_codec == "fp16":
++            other = np.load(os.path.join(root, files["other"]), mmap_mode="r")
++            other_mask = other_non_vq = other_codebook = other_indices = None
++        elif other_codec == "vq":
++            other_meta = attributes_meta["vq"]
++            other_root = os.path.join(root, "attributes", "vq")
++            other_mask = np.unpackbits(
++                np.fromfile(os.path.join(other_root, other_meta["files"]["non_vq_mask"]), dtype=np.uint8),
++                bitorder="big",
++            )[:count].astype(bool, copy=False)
++            other_non_vq = np.load(os.path.join(other_root, other_meta["files"]["non_vq"]), mmap_mode="r")
++            other_codebook = np.load(os.path.join(other_root, other_meta["files"]["codebook"]), mmap_mode="r")
++            other_indices = self._unpack_clm_vq_indices(
++                os.path.join(other_root, other_meta["files"]["vq_indices"]),
++                int(other_meta["vq_count"]), int(other_meta["index_bits"]),
++            )
++            other = None
++        else:
++            raise ValueError(f"unsupported CLM auxiliary codec: {other_codec}")
++        profile["decode_metadata_s"] = time.perf_counter() - decode_start
++
++        upload_start = time.perf_counter()
++        params = torch.empty((count, 48), dtype=torch.float32, device="cuda")
++        other_params = torch.empty((count, 8), dtype=torch.float32, device="cuda")
++        xyz_params = torch.empty((count, 3), dtype=torch.float32, device="cuda")
++        high_cursor = low_cursor = 0
++        other_high_cursor = other_low_cursor = 0
++        for start in range(0, count, chunk_size):
++            end = min(start + chunk_size, count)
++            local_mask = sh_mask[start:end]
++            high_count = int(local_mask.sum())
++            low_count = int(local_mask.size - high_count)
++            sh_chunk = np.empty((end - start, 48), dtype=np.float32)
++            if high_count:
++                sh_chunk[local_mask] = sh_non_vq[high_cursor:high_cursor + high_count]
++            if low_count:
++                sh_chunk[~local_mask] = sh_codebook[sh_indices[low_cursor:low_cursor + low_count]]
++            high_cursor += high_count
++            low_cursor += low_count
++
++            if other_codec == "fp16":
++                other_chunk = np.asarray(other[start:end], dtype=np.float32)
++            else:
++                local_other_mask = other_mask[start:end]
++                other_high_count = int(local_other_mask.sum())
++                other_low_count = int(local_other_mask.size - other_high_count)
++                other_chunk = np.empty((end - start, 8), dtype=np.float32)
++                if other_high_count:
++                    other_chunk[local_other_mask] = other_non_vq[other_high_cursor:other_high_cursor + other_high_count]
++                if other_low_count:
++                    other_chunk[~local_other_mask] = other_codebook[
++                        other_indices[other_low_cursor:other_low_cursor + other_low_count]
++                    ]
++                other_high_cursor += other_high_count
++                other_low_cursor += other_low_count
++            params[start:end].copy_(torch.from_numpy(sh_chunk), non_blocking=False)
++            other_params[start:end].copy_(torch.from_numpy(other_chunk), non_blocking=False)
++            # np.load(..., mmap_mode="r") exposes a read-only buffer; copy it
++            # before wrapping to keep PyTorch's CPU-to-GPU transfer well-defined.
++            xyz_params[start:end].copy_(torch.from_numpy(np.array(xyz[start:end], dtype=np.float32, copy=True)), non_blocking=False)
++        self._sync_cuda()
++        profile["reconstruct_and_upload_s"] = time.perf_counter() - upload_start
++
++        self.active_sh_degree = self.max_sh_degree
++        self._xyz = nn.Parameter(xyz_params.requires_grad_(False))
++        self._features_dc = nn.Parameter(params[:, :3].view(count, 1, 3).requires_grad_(False))
++        self._features_rest = nn.Parameter(params[:, 3:].view(count, 15, 3).requires_grad_(False))
++        self._opacity = nn.Parameter(other_params[:, :1].requires_grad_(False))
++        self._scaling = nn.Parameter(other_params[:, 1:4].requires_grad_(False))
++        self._rotation = nn.Parameter(other_params[:, 4:8].requires_grad_(False))
++        self._sync_cuda()
++        profile["load_vq_total_s"] = time.perf_counter() - total_start
++        profile.update({"gaussian_count": count, "other_codec": other_codec})
++        self._load_vq_profile = profile
+         
+         
+     
+diff --git a/scripts/run_train_densify_prune.sh b/scripts/run_train_densify_prune.sh
+index f7e7e3a..c4ebb9a 100755
+--- a/scripts/run_train_densify_prune.sh
++++ b/scripts/run_train_densify_prune.sh
+@@ -13,7 +13,7 @@ port=6035
+ 
+ # Only one dataset specified here
+ declare -a run_args=(
+-    "bicycle"
++    "truck"
+     # "bonsai"
+     # "counter"
+     # "kitchen"
+@@ -62,8 +62,8 @@ for arg in "${run_args[@]}"; do
+           echo "GPU $gpu_id is available. Starting train_densify_prune.py with dataset '$arg', prune_percent '$prune_percent', prune_type '$prune_type', prune_decay '$prune_decay', and v_pow '$vp' on port $port"
+ 
+           CUDA_VISIBLE_DEVICES=$gpu_id nohup python train_densify_prune.py \
+-            -s "PATH/TO/DATASET/$arg" \
+-            -m "OUTPUT/PATH/${arg}" \
++            -s "/home/zhubowen/3dgs_data/$arg" \
++            -m "/home/zhubowen/LightGaussian/output/${arg}" \
+             --prune_percent "$prune_percent" \
+             --prune_decay "$prune_decay" \
+             --prune_iterations 20000 \
+diff --git a/scripts/run_vectree_quantize.sh b/scripts/run_vectree_quantize.sh
+index b93c774..4b1d92f 100755
+--- a/scripts/run_vectree_quantize.sh
++++ b/scripts/run_vectree_quantize.sh
+@@ -1,17 +1,17 @@
+ #!/bin/bash
+ 
+ # SCENES=(bicycle bonsai counter garden kitchen room stump train truck)
+-SCENES=(room)
++SCENES=(truck)
+ VQ_RATIO=0.6
+ CODEBOOK_SIZE=8192
+ 
+ for SCENE in "${SCENES[@]}"   # Add more scenes as needed
+ do
+-    IMP_PATH=./vectree/pruned_distilled/${SCENE}
+-    INPUT_PLY_PATH=./vectree/pruned_distilled/${SCENE}/iteration_40000/point_cloud.ply
++    IMP_PATH=/home/zhubowen/models/truck
++    INPUT_PLY_PATH=/home/zhubowen/models/truck/point_cloud/iteration_30000/point_cloud.ply
+     SAVE_PATH=./vectree/output/${SCENE}
+ 
+-    CMD="CUDA_VISIBLE_DEVICES=0 python vectree/vectree.py \
++    CMD="LQ_DEBUG_DEQUANTIZE=1 CUDA_VISIBLE_DEVICES=0 python vectree/vectree.py \
+     --important_score_npz_path ${IMP_PATH} \
+     --input_path ${INPUT_PLY_PATH} \
+     --save_path ${SAVE_PATH} \
+diff --git a/submodules/compress-diff-gaussian-rasterization b/submodules/compress-diff-gaussian-rasterization
+--- a/submodules/compress-diff-gaussian-rasterization
++++ b/submodules/compress-diff-gaussian-rasterization
+@@ -1 +1 @@
+-Subproject commit 240618bbc5fb21c270a0c5babb292615011a2f15
++Subproject commit 240618bbc5fb21c270a0c5babb292615011a2f15-dirty
+diff --git a/utils/camera_utils.py b/utils/camera_utils.py
+index a5b24f8..81467b3 100755
+--- a/utils/camera_utils.py
++++ b/utils/camera_utils.py
+@@ -62,6 +62,7 @@ def loadCam(args, id, cam_info, resolution_scale):
+         image_name=cam_info.image_name,
+         uid=id,
+         data_device=args.data_device,
++        keep_gt_on_cpu=getattr(args, "keep_gt_on_cpu", False),
+     )
+ 
+ 
+diff --git a/utils/save_imp_score.py b/utils/save_imp_score.py
+index 6c1af9f..8083fb9 100755
+--- a/utils/save_imp_score.py
++++ b/utils/save_imp_score.py
+@@ -35,7 +35,8 @@ import numpy as np
+ 
+ def save_imp_score(dataset, opt, pipe, checkpoint, args):
+     gaussians = GaussianModel(dataset.sh_degree)
+-    scene = Scene(dataset, gaussians)
++    # scene = Scene(dataset, gaussians)
++    scene = Scene(dataset, gaussians, load_iteration=30000, shuffle=False)
+     gaussians.training_setup(opt)
+     if checkpoint:
+         (model_params, first_iter) = torch.load(checkpoint)
+@@ -45,7 +46,8 @@ def save_imp_score(dataset, opt, pipe, checkpoint, args):
+     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+     gaussian_list, imp_list = prune_list(gaussians, scene, pipe, background) 
+     v_list = calculate_v_imp_score(gaussians, imp_list, args.v_pow)
+-    np.savez(os.path.join(scene.model_path,"imp_score"), v_list)
++    # np.savez(os.path.join(scene.model_path,"imp_score"), v_list)
++    np.savez(os.path.join(scene.model_path, "imp_score"), v_list.detach().cpu().numpy())
+     
+     # If you want to print the imp_score:
+     if args.show_imp_score:
+diff --git a/vectree/utils.py b/vectree/utils.py
+index a811b6b..4ad194b 100755
+--- a/vectree/utils.py
++++ b/vectree/utils.py
+@@ -1,13 +1,46 @@
+-import os, math, torch
++import os, math, time, torch
+ import numpy as np
+ from plyfile import PlyData, PlyElement
+ 
+-def load_vqgaussian(path, device='cuda'):
++def _env_flag(name, default=False):
++    value = os.getenv(name)
++    if value is None:
++        return default
++    return value.lower() in ("1", "true", "yes", "on")
++
++
++def load_vqgaussian(path, device='cuda', timings_out=None):
++    debug_dequant_timing = _env_flag("LQ_DEBUG_DEQUANTIZE", False)
++    timings = {}
++
++    def maybe_sync():
++        if not debug_dequant_timing:
++            return
++        dev = torch.device(device)
++        if dev.type == "cuda" and torch.cuda.is_available():
++            torch.cuda.synchronize(device=dev)
++
++    def tic():
++        if not debug_dequant_timing:
++            return None
++        maybe_sync()
++        return time.perf_counter()
++
++    def toc(name, start_time):
++        if not debug_dequant_timing:
++            return
++        maybe_sync()
++        timings[name] = timings.get(name, 0.0) + (time.perf_counter() - start_time)
++
++    total_start = tic()
++
+     def load_f(name, allow_pickle=False,array_name='arr_0'):
+         return np.load(os.path.join(path,name),allow_pickle=allow_pickle)[array_name]
+ 
++    t = tic()
+     metadata = load_f('metadata.npz',allow_pickle=True,array_name='metadata')
+     metadata = metadata.item()
++    toc("load_metadata", t)
+ 
+     ## load basic info
+     codebook_size = metadata['codebook_size']   
+@@ -18,13 +51,16 @@ def load_vqgaussian(path, device='cuda'):
+ 
+     # ===================================================== load vq_SH ============================================
+     ## loading the two masks  
++    t = tic()
+     non_vq_mask = load_f('non_vq_mask.npz')
+     non_vq_mask = np.unpackbits(non_vq_mask)
+     non_vq_mask = non_vq_mask[:input_pc_num] 
+     non_vq_mask = torch.from_numpy(non_vq_mask).bool().to(device)               # non_vq_mask
+     all_one_mask = torch.ones_like(non_vq_mask).bool().to(device)               # all_one_mask
++    toc("load_masks", t)
+ 
+     ## loading codebook and vq indexes
++    t = tic()
+     codebook = load_f('codebook.npz')
+     codebook = torch.from_numpy(codebook).float().to(device)
+     vq_mask = torch.logical_xor(non_vq_mask, all_one_mask)                    # vq_mask
+@@ -36,18 +72,25 @@ def load_vqgaussian(path, device='cuda'):
+     vq_indexs = torch.from_numpy(vq_indexs).float()
+     vq_indexs = bin2dec(vq_indexs, bits=bit_length)
+     vq_indexs = vq_indexs.long().to(device)                                 # vq_indexs
++    toc("load_codebook_and_indices", t)
+ 
+     # ===================================================== load non_vq_SH ==========================================
++    t = tic()
+     non_vq_feats = load_f('non_vq_feats.npz')
+     non_vq_feats = torch.from_numpy(non_vq_feats).float().to(device)
++    toc("load_non_vq_feats", t)
+ 
+     # =========================================== load xyz & other attr(opacity + 3*scale + 4*rot)  ===============
++    t = tic()
+     other_attribute = load_f('other_attribute.npz')
+     other_attribute = torch.from_numpy(other_attribute).float().to(device)
+ 
+     xyz = load_f('xyz.npz')
+     xyz = torch.from_numpy(xyz).float().to(device)
++    toc("load_xyz_and_other_attrs", t)
++
+     # =========================================== build full features  =============================================
++    t = tic()
+     full_feats = torch.zeros(input_pc_num, input_pc_dim).to(device)
+     # --- xyz & other attr---
+     full_feats[:, 0:3] = xyz
+@@ -61,7 +104,29 @@ def load_vqgaussian(path, device='cuda'):
+     # --- non_vq_SH ---
+     # non_vq_mask = torch.logical_xor(vq_mask, all_one_mask)   
+     full_feats[non_vq_mask, 6:6+codebook_dim] = non_vq_feats
+-
++    toc("reconstruct_full_feats", t)
++
++    toc("total_dequantize", total_start)
++
++    if debug_dequant_timing:
++        total_time = timings.get("total_dequantize", 0.0)
++        print("\n[Debug][dequantize] latency breakdown:")
++        ordered_names = [
++            "load_metadata",
++            "load_masks",
++            "load_codebook_and_indices",
++            "load_non_vq_feats",
++            "load_xyz_and_other_attrs",
++            "reconstruct_full_feats",
++        ]
++        for name in ordered_names:
++            section_time = timings.get(name, 0.0)
++            ratio = (section_time / total_time * 100.0) if total_time > 0 else 0.0
++            print(f"  {name:28s}: {section_time * 1000.0:8.3f} ms ({ratio:5.1f}%)")
++        print(f"  {'total_dequantize':28s}: {total_time * 1000.0:8.3f} ms")
++
++    if timings_out is not None:
++        timings_out.update(timings)
+     return full_feats
+ 
+ 
+@@ -109,4 +174,3 @@ def dec2bin(x, bits):
+ def bin2dec(b, bits):
+     mask = 2 ** torch.arange(bits - 1, -1, -1).to(b.device, b.dtype)
+     return torch.sum(mask * b, -1)
+-
+diff --git a/vectree/vectree.py b/vectree/vectree.py
+index 14f55f8..07d9798 100755
+--- a/vectree/vectree.py
++++ b/vectree/vectree.py
+@@ -15,13 +15,15 @@ def parse_args():
+     parser.add_argument("--save_path", type=str, default='./output/room')  
+     parser.add_argument("--no_load_data", type=bool, default=False)
+     parser.add_argument("--no_save_ply", type=bool, default=False)
+-    parser.add_argument("--sh_degree", type=int, default=2)
++    parser.add_argument("--sh_degree", type=int, default=3)
+ 
+-    parser.add_argument("--iteration_num", type=float, default=1000)
++    parser.add_argument("--iteration_num", type=int, default=1000)
+     parser.add_argument("--vq_ratio", type=float, default=0.6)
+     parser.add_argument("--codebook_size", type=int, default=2**13)  # 2**13 = 8192
+     parser.add_argument("--no_IS", type=bool, default=False)
+     parser.add_argument("--vq_way", type=str, default='half') 
++    parser.add_argument("--xyz_dtype", choices=("fp32", "fp16"), default="fp32",
++                        help="deployment XYZ storage; fp16 preserves row order while reducing package size")
+     opt = parser.parse_args() 
+     return opt
+     
+@@ -113,6 +115,7 @@ class Quantization():
+             metadata['input_pc_dim'] = self.feats_bak.shape[1]  
+             metadata['codebook_size'] = self.codebook_size
+             metadata['codebook_dim'] = self.sh_dim
++            metadata['xyz_dtype'] = opt.xyz_dtype
+             np.savez_compressed(f'{save_path}/extreme_saving/metadata.npz', metadata=metadata)
+ 
+             # ===================================================== save vq_SH =============================================
+@@ -143,6 +146,8 @@ class Quantization():
+             np.savez_compressed(f'{save_path}/extreme_saving/other_attribute.npz', wage_other_attribute)
+ 
+             xyz = self.feats_bak[:, 0:3]
++            if opt.xyz_dtype == 'fp16':
++                xyz = xyz.half()
+             np.savez_compressed(f'{save_path}/extreme_saving/xyz.npz', xyz)  
+             
+ 
+@@ -212,6 +217,9 @@ class Quantization():
+ 
+         if self.no_save_ply == False:
+             os.makedirs(f'{self.ply_path}/', exist_ok=True)
++            # print("dequantized_feats.shape =", dequantized_feats.shape)
++            # print("self.sh_dim =", self.sh_dim)
++            # print("first row dim =", dequantized_feats.shape[1])
+             write_ply_data(dequantized_feats.cpu().numpy(), self.ply_path, self.sh_dim)
+ 
+ 
+@@ -224,4 +232,3 @@ if __name__=='__main__':
+     vq.dequantize()
+     
+     print("All done!")
+-
+

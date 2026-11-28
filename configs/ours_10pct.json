@@ -1,0 +1,17 @@
+{
+  "schema": "react.hpca.ours.v1",
+  "small_scene": {
+    "source": "LightGaussian-pruned 10 percent checkpoint",
+    "prune_type": "v_important_score",
+    "v_pow": 0.1,
+    "prune_iterations": 5000,
+    "prune_percent": 0.35,
+    "sort": "xyz",
+    "xyz": "fp32",
+    "higher_order_sh": "bc7",
+    "sh0_transform": "rgb",
+    "attribute_pack": "compact3",
+    "attribute_codec": "hevc_yuv444_lossless",
+    "decode_backend": "nvdec_native"
+  }
+}

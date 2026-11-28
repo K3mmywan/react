@@ -1,0 +1,5 @@
+# Reproduction-critical packages added to every method environment.
+# lpipsPyTorch is vendored once under methods/vendor; it is intentionally not
+# installed from an unversioned package index or selected per method.
+Pillow==9.5.0
+nvidia-ml-py==12.560.30

@@ -1,0 +1,47 @@
+diff --git a/arguments/__init__.py b/arguments/__init__.py
+index effffc8..5128485 100644
+--- a/arguments/__init__.py
++++ b/arguments/__init__.py
+@@ -95,6 +95,10 @@ class OptimizationParams(ParamGroup):
+         self.net_lr = 0.01
+         self.net_lr_step = [5_000, 15_000, 25_000]
+         self.lambda_mask = 0.0005
++        # Benchmark mode: preserve every trained Gaussian and disable the
++        # Compact3DGS-specific mask/final compaction stages.  This makes a
++        # VQ-only rate point possible without changing normal training.
++        self.disable_compaction_pruning = False
+         super().__init__(parser, "Optimization Parameters")
+ 
+ def get_combined_args(parser : ArgumentParser):
+diff --git a/submodules/diff-gaussian-rasterization b/submodules/diff-gaussian-rasterization
+--- a/submodules/diff-gaussian-rasterization
++++ b/submodules/diff-gaussian-rasterization
+@@ -1 +1 @@
+-Subproject commit 59f5f77e3ddbac3ed9db93ec2cfe99ed6c5d121d
++Subproject commit 59f5f77e3ddbac3ed9db93ec2cfe99ed6c5d121d-dirty
+diff --git a/train.py b/train.py
+index 0eb2e8a..dc431d4 100644
+--- a/train.py
++++ b/train.py
+@@ -104,7 +104,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                 progress_bar.close()
+             
+             if iteration == opt.iterations:
+-                storage = gaussians.final_prune(compress=comp)
++                if opt.disable_compaction_pruning:
++                    storage = "compaction pruning disabled for VQ-only benchmark"
++                else:
++                    storage = gaussians.final_prune(compress=comp)
+                 with open(os.path.join(args.model_path, "storage"), 'w') as c:
+                     c.write(storage)
+                 gaussians.precompute()
+@@ -128,7 +131,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
+                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
+                     gaussians.reset_opacity()
+             else:
+-                if iteration % opt.mask_prune_iter == 0:
++                if not opt.disable_compaction_pruning and iteration % opt.mask_prune_iter == 0:
+                     gaussians.mask_prune()
+ 
+             # Optimizer step
+

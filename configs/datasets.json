@@ -1,0 +1,53 @@
+{
+  "schema": "react.hpca.datasets.v1",
+  "datasets": {
+    "mipnerf360": {
+      "display_name": "Mip-NeRF 360",
+      "scenes": [
+        "bicycle",
+        "flowers",
+        "garden",
+        "stump",
+        "treehill",
+        "room",
+        "counter",
+        "kitchen",
+        "bonsai"
+      ],
+      "images": "images",
+      "resolution": -1,
+      "default_root": "datasets/data"
+    },
+    "tanksandtemples": {
+      "display_name": "Tanks & Temples",
+      "scenes": [
+        "truck",
+        "train"
+      ],
+      "images": "images",
+      "resolution": -1,
+      "default_root": "datasets/data"
+    },
+    "deepblending": {
+      "display_name": "Deep Blending",
+      "scenes": [
+        "drjohnson",
+        "playroom"
+      ],
+      "images": "images",
+      "resolution": -1,
+      "default_root": "datasets/data"
+    }
+  },
+  "aliases": {
+    "mip-nerf360": "mipnerf360",
+    "mip_nerf_360": "mipnerf360",
+    "mip360": "mipnerf360",
+    "tanks_and_temples": "tanksandtemples",
+    "tanks-temples": "tanksandtemples",
+    "tandt": "tanksandtemples",
+    "tt": "tanksandtemples",
+    "deep-blending": "deepblending",
+    "deep_blending": "deepblending"
+  }
+}

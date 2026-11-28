@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+root=$PWD
+context=${1:?Usage: stage.sh EMPTY_BUILD_CONTEXT}
+mkdir -p "$context"
+context=$(realpath "$context")
+if [[ -n "$(ls -A "$context")" ]]; then
+    echo "Build context must be empty: $context" >&2
+    exit 2
+fi
+conda_root=$(realpath "${AE_CONDA_ROOT:-$HOME/miniconda3}")
+vendor_root=${AE_VENDOR_ROOT:-$root/third_party}
+copy_tree() {
+    local source
+    source=$(realpath -e "$1")
+    local destination=$2
+    shift 2
+    mkdir -p "$destination"
+    local link_options=()
+    if [[ "$(stat -c %d "$source")" == "$(stat -c %d "$destination")" ]]; then
+        link_options+=(--link-dest="$source")
+    fi
+    rsync -aH "${link_options[@]}" "$@" "$source/" "$destination/"
+}
+filters=(--exclude=.git --exclude=__pycache__ --exclude='*.pyc' --exclude='*.log')
+app="$context/project"
+mkdir -p "$app" "$context/vgg" "$context/toolkits"
+cp artifact.py table_ix.py table_xii.py reproduce_all.sh README.md ARTIFACT_EVALUATION.md MANIFEST.md "$app/"
+mkdir -p "$app/docker"
+cp docker/README.md docker/run.sh "$app/docker/"
+for dir in artifactlib configs datasets environment methods ours tools; do
+    copy_tree "$root/$dir" "$app/$dir" "${filters[@]}" --exclude=/data
+done
+mkdir -p "$app/assets/metric_weights" "$app/checkpoints" "$app/third_party"
+cp assets/metric_weights/vgg_lpips_v0.1.pth "$app/assets/metric_weights/"
+cp third_party/{README.md,repos.lock.json} "$app/third_party/"
+copy_tree "$root/third_party/patches" "$app/third_party/patches"
+cp checkpoints/{README.md,install_pretrained.py} "$app/checkpoints/"
+
+echo "Staging the TABLE IX and TABLE XII checkpoint packages"
+mapfile -t scenes < <(python3 -c 'import json; print(*(s for d in json.load(open("configs/datasets.json"))["datasets"].values() for s in d["scenes"]), sep="\n")')
+test "${#scenes[@]}" -gt 0
+for method in vanilla_3dgs lightgaussian rdo_gaussian compact3dgs fcgs c3dgs react_unpruned react_pruned; do
+    for scene in "${scenes[@]}"; do
+        copy_tree "$root/checkpoints/$method/$scene" "$app/checkpoints/$method/$scene" "${filters[@]}"
+    done
+done
+for variant in video_only texture_bc7; do
+    copy_tree "$root/checkpoints/ours/ablations/$variant" "$app/checkpoints/ours/ablations/$variant" "${filters[@]}"
+done
+
+echo "Staging the method checkouts and compiled codecs"
+for repo in gaussian-splatting LightGaussian RDO-Gaussian Compact-3DGS FCGS C3DGS REACT; do
+    checkout="$root/third_party/$repo"
+    if [[ ! -d "$checkout" ]]; then
+        checkout="$vendor_root/$repo"
+    fi
+    copy_tree "$checkout" "$app/third_party/$repo" "${filters[@]}" --exclude=/codec_paths.env
+done
+nvtt=${AE_NVTT_ROOT:-$root/third_party/.react-build-deps/nvtt-3.2.5}
+mkdir -p "$app/third_party/.react-build-deps/nvtt-3.2.5"
+cp -L "$nvtt/libnvtt.so.30205" "$nvtt/LICENSE.TXT" "$app/third_party/.react-build-deps/nvtt-3.2.5/"
+cp -L "${AE_VGG_WEIGHTS:-$HOME/.cache/torch/hub/checkpoints/vgg16-397923af.pth}" "$context/vgg/vgg16-397923af.pth"
+
+echo "Staging Conda and the seven method environments"
+copy_tree "$conda_root" "$context/conda" "${filters[@]}" --exclude=/pkgs --exclude=/envs --exclude='/.condarc*'
+for env in gs lightgaussian rdo_3dgs compact3dgs fcgs c3dgs react; do
+    copy_tree "$conda_root/envs/$env" "$context/conda/envs/$env" "${filters[@]}"
+done
+
+echo "Staging the CUDA toolkits"
+for version in 12.1 13.0; do
+    copy_tree "/usr/local/cuda-$version" "$context/toolkits/cuda-$version" --exclude='/nsight-*' --exclude=/doc
+done

@@ -1,0 +1,11 @@
+{
+  "schema": "react.hpca.third_party.v1",
+  "repositories": {
+    "gaussian-splatting": {"url": "https://github.com/graphdeco-inria/gaussian-splatting", "commit": "54c035f7834b564019656c3e3fcc3646292f727d", "submodules": true},
+    "LightGaussian": {"url": "https://github.com/VITA-Group/LightGaussian.git", "commit": "6676b983e77baadd909effc56a6aaadafa964dcc", "submodules": true},
+    "RDO-Gaussian": {"url": "https://github.com/USTC-IMCL/RDO-Gaussian.git", "commit": "710ebab80572720b4873940fe4f508999a4ca74e", "submodules": true},
+    "Compact-3DGS": {"url": "https://github.com/maincold2/Compact-3DGS.git", "commit": "c5d761fe30d306627a8a432204e8309bd0456732", "submodules": true},
+    "FCGS": {"url": "https://github.com/YihangChen-ee/FCGS.git", "commit": "31e59a46f7e51505b46a7bbe6e53268ee3155fbf", "submodules": true},
+    "C3DGS": {"url": "https://github.com/KeKsBoTer/c3dgs.git", "commit": "2a234af55fbe8b90c8829c1436ce80088c4b622b", "submodules": true}
+  }
+}

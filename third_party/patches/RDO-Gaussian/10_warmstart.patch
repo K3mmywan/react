@@ -1,0 +1,25 @@
+diff --git a/arguments/__init__.py b/arguments/__init__.py
+--- a/arguments/__init__.py
++++ b/arguments/__init__.py
+@@ -57,6 +57,7 @@ class ModelParams(ParamGroup):
+         # and never materialize the full decoded parameter set on CUDA.
+         self.rdo_stream = False
+         self.rdo_stream_batch_size = 8192
++        self.warmstart_ply = ""
+         super().__init__(parser, "Loading Parameters", sentinel)
+ 
+     def extract(self, args):
+diff --git a/scene/__init__.py b/scene/__init__.py
+--- a/scene/__init__.py
++++ b/scene/__init__.py
+@@ -84,6 +84,9 @@ class Scene:
+             else:
+                 self.gaussians.decode(bitstream_path)
+         else:
+-            self.gaussians.create_from_pcd(scene_info.point_cloud, self.cameras_extent)
++            if getattr(args, "warmstart_ply", ""):
++                self.gaussians.load_ply(args.warmstart_ply)
++            else:
++                self.gaussians.create_from_pcd(scene_info.point_cloud, self.cameras_extent)
+ 
+     def save(self, iteration):

@@ -1,0 +1,57 @@
+{
+  "schema": "react.hpca.methods.v1",
+  "methods": {
+    "vanilla_3dgs": {
+      "repo": "gaussian-splatting",
+      "env": "gs",
+      "small": true,
+      "claimed_rate": "100%"
+    },
+    "lightgaussian": {
+      "repo": "LightGaussian",
+      "env": "lightgaussian",
+      "small": true,
+      "claimed_rate": "10%"
+    },
+    "rdo_gaussian": {
+      "repo": "RDO-Gaussian",
+      "env": "rdo_3dgs",
+      "small": true,
+      "claimed_rate": "10%"
+    },
+    "compact3dgs": {
+      "repo": "Compact-3DGS",
+      "env": "compact3dgs",
+      "small": true,
+      "claimed_rate": "10%"
+    },
+    "fcgs": {
+      "repo": "FCGS",
+      "env": "fcgs",
+      "small": true,
+      "claimed_rate": "10%",
+      "fixed_parameters_no_rate_search": true
+    },
+    "c3dgs": {
+      "repo": "C3DGS",
+      "env": "c3dgs",
+      "small": true,
+      "claimed_rate": "10%",
+      "fixed_parameters_no_rate_search": true
+    },
+    "ours": {
+      "repo": "REACT",
+      "env": "react",
+      "default_configuration": "react",
+      "small": true,
+      "claimed_rate": "10%"
+    }
+  },
+  "aliases": {
+    "3dgs": "vanilla_3dgs",
+    "vanilla": "vanilla_3dgs",
+    "rdo": "rdo_gaussian",
+    "compact": "compact3dgs",
+    "react": "ours"
+  }
+}

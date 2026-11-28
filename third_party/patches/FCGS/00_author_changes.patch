@@ -1,0 +1,227 @@
+diff --git a/decode_single_scene_validate.py b/decode_single_scene_validate.py
+index fb00c0d..dcd62d4 100644
+--- a/decode_single_scene_validate.py
++++ b/decode_single_scene_validate.py
+@@ -37,13 +37,13 @@ def train(args):
+     dataset = D1(
+         data_device='cuda',
+         eval=True,
+-        images='images',
++        images=args.images,
+         lod=0,
+         model_path="",
+-        resolution=-1,
++        resolution=args.resolution,
+         sh_degree=3,
+         source_path=args.source_path,
+-        white_background=False,
++        white_background=args.white_background,
+     )
+     pipeline = D2(
+         convert_SHs_python=False,
+@@ -123,6 +123,11 @@ if __name__ == "__main__":
+     parser.add_argument("--bit_path_from", default="./bitstreams/tmp/", type=str)
+     parser.add_argument("--ply_path_to", default="./bitstreams/tmp/point_cloud.ply", type=str)
+     parser.add_argument("--source_path", default="./path/to/scene/", type=str)
++    parser.add_argument("--images", default="images", type=str,
++                        help="Image subdirectory used by the original 3DGS model.")
++    parser.add_argument("--resolution", default=-1, type=int,
++                        help="3DGS image-resolution setting; must match the source model.")
++    parser.add_argument("--white_background", action="store_true",
++                        help="Use a white render background for Blender-style scenes.")
+     args = parser.parse_args(sys.argv[1:])
+     train(args)
+-
+diff --git a/encode_single_scene.py b/encode_single_scene.py
+index 06ef812..1c999a8 100644
+--- a/encode_single_scene.py
++++ b/encode_single_scene.py
+@@ -18,8 +18,8 @@ def train(args):
+     g_xyz = gaussians._xyz.detach()
+     N_gaussian = g_xyz.shape[0]
+ 
+-    per_step_size = 100_0000
+-    if N_gaussian > 100_0000 and N_gaussian < 110_0000:
++    per_step_size = args.per_step_size
++    if args.per_step_size == 1_000_000 and N_gaussian > 100_0000 and N_gaussian < 110_0000:
+         per_step_size = 110_0000
+ 
+     _features_dc = gaussians._features_dc.detach().view(N_gaussian, -1)  # [N, 1, 3] -> [N, 3]
+@@ -51,6 +51,8 @@ def train(args):
+             g_xyz_in = g_xyz[s*per_step_size:s*per_step_size+per_step_size]
+             g_fea_in = g_fea[s*per_step_size:s*per_step_size+per_step_size]
+             ttl_size += CM.compress(g_xyz_in, g_fea_in, root_path=bit_save_path, chunk_size_list=chunk_size_list, determ_codec=args.determ)[3]
++            del g_xyz_in, g_fea_in
++            torch.cuda.empty_cache()
+     torch.cuda.synchronize(); t2 = time.time()
+     print('time:', t2-t1)
+ 
+@@ -64,8 +66,9 @@ if __name__ == "__main__":
+     parser.add_argument("--lmd", default=1e-4, choices=[1e-4, 2e-4, 4e-4, 8e-4, 16e-4], type=float)
+     parser.add_argument("--nr", default=3, type=float)
+     parser.add_argument("--determ", default=1, type=float)
++    parser.add_argument("--per_step_size", default=1_000_000, type=int,
++                        help="Gaussians per independently coded chunk; lower this when GPU memory is shared.")
+     parser.add_argument("--bit_path_to", default="./bitstreams/tmp/", type=str)
+     parser.add_argument("--ply_path_from", default="./xxx/point_cloud.ply", type=str)
+     args = parser.parse_args(sys.argv[1:])
+     train(args)
+-
+diff --git a/gaussian_renderer/__init__.py b/gaussian_renderer/__init__.py
+index 09670bc..b0a5487 100644
+--- a/gaussian_renderer/__init__.py
++++ b/gaussian_renderer/__init__.py
+@@ -47,7 +47,10 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor,
+         sh_degree=pc.active_sh_degree,
+         campos=viewpoint_camera.camera_center,
+         prefiltered=False,
+-        debug=pipe.debug
++        debug=pipe.debug,
++        # Required by the current rasterizer binding.  FCGS was released
++        # against an older binding where this field did not exist.
++        antialiasing=False,
+     )
+ 
+     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
+@@ -85,7 +88,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor,
+         colors_precomp = override_color
+ 
+     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
+-    rendered_image, radii = rasterizer(
++    raster_outputs = rasterizer(
+         means3D = means3D,
+         means2D = means2D,
+         shs = shs,
+@@ -95,6 +98,19 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor,
+         rotations = rotations,
+         cov3D_precomp = cov3D_precomp)
+ 
++    # The installed rasterizer is the depth/influence variant
++    # and returns (image, influence, radii, depth).  Older FCGS bindings
++    # returned only (image, radii).  FCGS needs just image and radii.
++    if len(raster_outputs) == 2:
++        rendered_image, radii = raster_outputs
++    elif len(raster_outputs) == 3:
++        # Current upstream antialiased binding: (image, radii, inverse_depth).
++        rendered_image, radii, _ = raster_outputs
++    elif len(raster_outputs) == 4:
++        rendered_image, _, radii, _ = raster_outputs
++    else:
++        raise RuntimeError(f"Unexpected Gaussian rasterizer output count: {len(raster_outputs)}")
++
+     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
+     # They will be excluded from value updates used in the splitting criteria.
+     return {"render": rendered_image,
+diff --git a/model/FCGS_model.py b/model/FCGS_model.py
+index d95ce53..e6aa486 100644
+--- a/model/FCGS_model.py
++++ b/model/FCGS_model.py
+@@ -610,7 +610,8 @@ class FCGS(nn.Module):
+                 bits_geo/b2M, bits_geo_main/b2M, bits_geo_hyp/b2M,
+                 )
+ 
+-    def decomprss(self, means=None, stds=None, root_path='./', chunk_size_list=()):
++    def decomprss(self, means=None, stds=None, root_path='./', chunk_size_list=(),
++                  return_intermediates=False):
+         c_size_fea, c_size_feq, c_size_geo = chunk_size_list
+         print('Start decompressing xyz...')
+         g_xyz = decompress_gaussian_params(
+@@ -787,4 +788,18 @@ class FCGS(nn.Module):
+             geo_q[s_st:s_ed] = geo_q_tmp
+ 
+         g_fea_fused_dec = torch.cat([fe_final, geo_q], dim=-1)
++        if return_intermediates:
++            # These tensors are emitted only for the GPU-resident online-decoder
++            # benchmark.  They are the *officially entropy-decoded* FCGS latent
++            # values, not a replacement bitstream.  In particular, recovering
++            # g_fea_enc_q still requires the original arithmetic/context decoder
++            # above; the returned representation allows the learned Decoder_fea
++            # and heads to be evaluated again in the per-frame GPU path.
++            intermediates = {
++                'mask_fea': mask_fea,
++                'g_fea_enc_q': g_fea_enc_q,
++                'fe_q': fe_q,
++                'geo_q': geo_q,
++            }
++            return g_xyz, g_fea_fused_dec, intermediates
+         return g_xyz, g_fea_fused_dec
+diff --git a/submodules/freqencoder/setup.py b/submodules/freqencoder/setup.py
+index 3eb4af7..0013c22 100644
+--- a/submodules/freqencoder/setup.py
++++ b/submodules/freqencoder/setup.py
+@@ -5,13 +5,13 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ _src_path = os.path.dirname(os.path.abspath(__file__))
+ 
+ nvcc_flags = [
+-    '-O3', '-std=c++14',
++    '-O3', '-std=c++17',
+     '-U__CUDA_NO_HALF_OPERATORS__', '-U__CUDA_NO_HALF_CONVERSIONS__', '-U__CUDA_NO_HALF2_OPERATORS__',
+     '-use_fast_math'
+ ]
+ 
+ if os.name == "posix":
+-    c_flags = ['-O3', '-std=c++14']
++    c_flags = ['-O3', '-std=c++17']
+ elif os.name == "nt":
+     c_flags = ['/O2', '/std:c++17']
+ 
+@@ -48,4 +48,4 @@ setup(
+     cmdclass={
+         'build_ext': BuildExtension,
+     }
+-)
+\ No newline at end of file
++)
+diff --git a/submodules/gridcreater/setup.py b/submodules/gridcreater/setup.py
+index 0ff9538..470e37a 100644
+--- a/submodules/gridcreater/setup.py
++++ b/submodules/gridcreater/setup.py
+@@ -5,12 +5,12 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ _src_path = os.path.dirname(os.path.abspath(__file__))
+ 
+ nvcc_flags = [
+-    '-O3', '-std=c++14',
++    '-O3', '-std=c++17',
+     '-U__CUDA_NO_HALF_OPERATORS__', '-U__CUDA_NO_HALF_CONVERSIONS__', '-U__CUDA_NO_HALF2_OPERATORS__',
+ ]
+ 
+ if os.name == "posix":
+-    c_flags = ['-O3', '-std=c++14']
++    c_flags = ['-O3', '-std=c++17']
+ elif os.name == "nt":
+     c_flags = ['/O2', '/std:c++17']
+ 
+@@ -47,4 +47,4 @@ setup(
+     cmdclass={
+         'build_ext': BuildExtension,
+     }
+-)
+\ No newline at end of file
++)
+diff --git a/submodules/gridencoder/setup.py b/submodules/gridencoder/setup.py
+index 714bf1c..8cbba95 100644
+--- a/submodules/gridencoder/setup.py
++++ b/submodules/gridencoder/setup.py
+@@ -5,12 +5,12 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+ _src_path = os.path.dirname(os.path.abspath(__file__))
+ 
+ nvcc_flags = [
+-    '-O3', '-std=c++14',
++    '-O3', '-std=c++17',
+     '-U__CUDA_NO_HALF_OPERATORS__', '-U__CUDA_NO_HALF_CONVERSIONS__', '-U__CUDA_NO_HALF2_OPERATORS__',
+ ]
+ 
+ if os.name == "posix":
+-    c_flags = ['-O3', '-std=c++14']
++    c_flags = ['-O3', '-std=c++17']
+ elif os.name == "nt":
+     c_flags = ['/O2', '/std:c++17']
+ 
+@@ -47,4 +47,4 @@ setup(
+     cmdclass={
+         'build_ext': BuildExtension,
+     }
+-)
+\ No newline at end of file
++)
+

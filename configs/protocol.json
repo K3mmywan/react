@@ -1,0 +1,48 @@
+{
+  "schema": "react.hpca.protocol.v1",
+  "hardware_reference": "NVIDIA GeForce RTX 3090 24GB",
+  "quality": {
+    "rgb_domain": "clamp_[0,1]_then_round_to_uint8",
+    "metrics": ["psnr", "ssim", "lpips_vgg_0.1"],
+    "aggregation": "arithmetic_mean_over_test_views",
+    "camera_source": "shared_manifest",
+    "gt_resize": "PIL_RGB_BICUBIC_to_manifest_resolution",
+    "gt_in_performance_window": false
+  },
+  "storage": {
+    "unit": "decimal_MB",
+    "bytes_per_mb": 1000000,
+    "include": "all_files_required_by_inference",
+    "ratio_denominator": "canonical_vanilla_iteration_30000_ply_bytes",
+    "target_fraction": 0.10,
+    "declared_acceptance_fraction": [0.09, 0.11]
+  },
+  "csl": {
+    "name": "model_load_to_first_frame",
+    "clock": "time.perf_counter",
+    "start": "immediately_before_model_file_io",
+    "end": "after_first_render_and_cuda_synchronize",
+    "includes": ["model_read", "decode", "reconstruction", "gpu_upload", "first_render"],
+    "excludes": ["python_startup", "module_import", "cuda_context_creation", "camera_manifest_loading", "gt_loading"],
+    "fresh_process": true,
+    "repetitions": 3,
+    "aggregation": "median"
+  },
+  "memory": {
+    "reported_value": "nvml_incremental_peak_gb",
+    "window": "exactly_the_csl_window",
+    "baseline": "nvml_used_memory_immediately_before_csl_start",
+    "formula": "max_nvml_used_in_window_minus_baseline",
+    "sample_interval_ms": 5,
+    "unit": "decimal_GB",
+    "torch_peaks_are_diagnostic_only": true
+  },
+  "fps": {
+    "timer": "time.perf_counter_with_cuda_synchronize_at_loop_boundaries",
+    "warmup_frames": 10,
+    "frames": "all_shared_test_manifest_cameras",
+    "includes": ["complete_high_level_render_call", "python_render_wrapper", "method_required_per_frame_preparation", "temporary_tensor_allocation", "rasterizer_setup", "gpu_rendering"],
+    "excludes": ["disk_io", "model_load", "method_decode", "gt", "quality_metrics"],
+    "aggregation": "frames_over_synchronized_wall_time"
+  }
+}

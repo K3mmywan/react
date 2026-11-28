@@ -1,0 +1,135 @@
+diff --git a/compress.py b/compress.py
+index c571820..36866a0 100644
+--- a/compress.py
++++ b/compress.py
+@@ -147,6 +147,16 @@ def run_vq(
+     )
+     end_time = time.time()
+     timings["sensitivity_calculation"] = end_time-start_time
++    # Diagnostic-only rate calibration for the rebuttal harness.  It exits
++    # before compression and does not alter ordinary C3DGS runs.
++    if os.getenv("C3DGS_DUMP_IMPORTANCE"):
++        for name, values in (("color", color_importance.amax(-1)),
++                             ("gaussian", gaussian_sensitivity.amax(-1))):
++            quantiles = torch.quantile(
++                values, torch.tensor([0.0, .1, .2, .3, .4, .5, .6, .7, .8, .9, .95, 1.0], device=values.device)
++            )
++            print(f"RATE_QUANTILES {name}: " + ", ".join(f"{x:.9g}" for x in quantiles.tolist()))
++        return
+     # %%
+     print("vq compression..")
+     with torch.no_grad():
+diff --git a/compression/vq.py b/compression/vq.py
+index 5834d79..adbc1cb 100644
+--- a/compression/vq.py
++++ b/compression/vq.py
+@@ -3,12 +3,25 @@ import math
+ import time
+ import torch
+ from torch import nn
+-from torch_scatter import scatter
++# ``torch_scatter`` has no wheel for the CUDA 13 / PyTorch 2.10 stack used on
++# the rebuttal machine.  C3DGS only uses its ``sum`` mode below, for which
++# PyTorch's native index_add_ is equivalent.  Prefer the official extension
++# when present and otherwise use this narrowly-scoped compatibility fallback.
++try:
++    from torch_scatter import scatter
++except ModuleNotFoundError:
++    def scatter(src, index, dim=0, reduce="sum", dim_size=None):
++        if reduce != "sum" or dim != 0:
++            raise NotImplementedError("C3DGS compatibility scatter supports only dim=0, reduce=sum")
++        if dim_size is None:
++            dim_size = int(index.max().item()) + 1 if index.numel() else 0
++        out = torch.zeros((dim_size, *src.shape[1:]), dtype=src.dtype, device=src.device)
++        return out.index_add_(0, index.long(), src)
+ from typing import Tuple, Optional
+ from tqdm import trange
+ import gc
+ from scene.gaussian_model import GaussianModel
+-from utils.splats import to_full_cov, extract_rot_scale
++from utils.splats import extract_rot_scale_from_packed_chunked
+ from weighted_distance._C import weightedDistance
+ 
+ 
+@@ -216,9 +229,10 @@ def compress_covariance(
+             scale_normalize=True,
+         )
+     else:
+-        cov_codebook = torch.empty(
+-            (0, covariance.shape[1], 1), device=covariance.device
+-        )
++        # ``join_features`` concatenates codebook rows with packed (N, 6)
++        # covariances.  The original empty-codebook shape had one extra
++        # dimension and failed for a valid all-kept rate point.
++        cov_codebook = torch.empty((0, covariance.shape[1]), device=covariance.device)
+         cov_vq_indices = torch.empty((0,), device=covariance.device, dtype=torch.long)
+ 
+     compressed_cov, cov_indices = join_features(
+@@ -228,7 +242,9 @@ def compress_covariance(
+         cov_vq_indices,
+     )
+ 
+-    rot_vq, scale_vq = extract_rot_scale(to_full_cov(compressed_cov))
++    # Exact chunked covariance eigendecomposition.  It avoids a cuSOLVER
++    # workspace proportional to every Gaussian in the scene on 24-GB GPUs.
++    rot_vq, scale_vq = extract_rot_scale_from_packed_chunked(compressed_cov)
+ 
+     gaussians.set_gaussian_indexed(
+         rot_vq.to(compressed_cov.device),
+@@ -267,4 +283,3 @@ def compress_gaussians(
+                 gaussian_importance,
+                 gaussian_comp,
+             )
+-
+diff --git a/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h b/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
+index bc3f0ec..a78d236 100644
+--- a/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
++++ b/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
+@@ -12,6 +12,7 @@
+ #pragma once
+ 
+ #include <iostream>
++#include <cstdint>
+ #include <vector>
+ #include "rasterizer.h"
+ #include <cuda_runtime_api.h>
+@@ -71,4 +72,4 @@ namespace CudaRasterizer
+ 		T::fromChunk(size, P);
+ 		return ((size_t)size) + 128;
+ 	}
+-};
+\ No newline at end of file
++};
+diff --git a/utils/splats.py b/utils/splats.py
+index 1a274f8..d890bad 100644
+--- a/utils/splats.py
++++ b/utils/splats.py
+@@ -35,6 +35,27 @@ def extract_rot_scale(cov: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+     return rot, scaling
+ 
+ 
++def extract_rot_scale_from_packed_chunked(
++    packed_cov: torch.Tensor, chunk_size: int = 4096
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Convert packed 3x3 covariances without materializing an N x 3 x 3 batch.
++
++    This is algebraically identical to ``extract_rot_scale(to_full_cov(...))``.
++    C3DGS can contain several million Gaussians, for which a single batched
++    eigendecomposition has an impractically large cuSOLVER workspace on a
++    24-GB GPU.  Chunking changes only execution scheduling, not quantization,
++    codebooks, or the reconstructed values.
++    """
++    rotations = []
++    scalings = []
++    for begin in range(0, packed_cov.shape[0], chunk_size):
++        end = min(begin + chunk_size, packed_cov.shape[0])
++        rot, scale = extract_rot_scale(to_full_cov(packed_cov[begin:end]))
++        rotations.append(rot)
++        scalings.append(scale)
++    return torch.cat(rotations, dim=0), torch.cat(scalings, dim=0)
++
++
+ def build_covariance(rotation, scaling):
+     R = quaternion_to_matrix(rotation)
+     S = torch.diag_embed(scaling.square())
+

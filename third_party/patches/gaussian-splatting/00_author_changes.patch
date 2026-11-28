@@ -1,0 +1,223 @@
+diff --git a/arguments/__init__.py b/arguments/__init__.py
+index 0b2f448..65466ab 100644
+--- a/arguments/__init__.py
++++ b/arguments/__init__.py
+@@ -55,6 +55,9 @@ class ModelParams(ParamGroup):
+         self._white_background = False
+         self.train_test_exp = False
+         self.data_device = "cuda"
++        # Benchmarking option: decode camera images as usual, but keep the
++        # ground-truth image tensors (and their masks/depths) off the GPU.
++        self.keep_gt_on_cpu = False
+         self.eval = False
+         super().__init__(parser, "Loading Parameters", sentinel)
+ 
+diff --git a/scene/__init__.py b/scene/__init__.py
+index 8091614..ec3c145 100644
+--- a/scene/__init__.py
++++ b/scene/__init__.py
+@@ -12,6 +12,8 @@
+ import os
+ import random
+ import json
++import time
++import torch
+ from utils.system_utils import searchForMaxIteration
+ from scene.dataset_readers import sceneLoadTypeCallbacks
+ from scene.gaussian_model import GaussianModel
+@@ -29,6 +31,11 @@ class Scene:
+         self.model_path = args.model_path
+         self.loaded_iter = None
+         self.gaussians = gaussians
++        load_profile = getattr(args, "load_profile", None)
++
++        def record_timing(name, started):
++            if load_profile is not None:
++                load_profile[name] = time.perf_counter() - started
+ 
+         if load_iteration:
+             if load_iteration == -1:
+@@ -40,6 +47,7 @@ class Scene:
+         self.train_cameras = {}
+         self.test_cameras = {}
+ 
++        metadata_started = time.perf_counter()
+         if os.path.exists(os.path.join(args.source_path, "sparse")):
+             scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.depths, args.eval, args.train_test_exp)
+         elif os.path.exists(os.path.join(args.source_path, "transforms_train.json")):
+@@ -47,6 +55,7 @@ class Scene:
+             scene_info = sceneLoadTypeCallbacks["Blender"](args.source_path, args.white_background, args.depths, args.eval)
+         else:
+             assert False, "Could not recognize scene type!"
++        record_timing("scene_metadata_seconds", metadata_started)
+ 
+         if not self.loaded_iter:
+             with open(scene_info.ply_path, 'rb') as src_file, open(os.path.join(self.model_path, "input.ply") , 'wb') as dest_file:
+@@ -70,15 +79,25 @@ class Scene:
+ 
+         for resolution_scale in resolution_scales:
+             print("Loading Training Cameras")
++            train_cameras_started = time.perf_counter()
+             self.train_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.train_cameras, resolution_scale, args, scene_info.is_nerf_synthetic, False)
++            if load_profile is not None:
++                torch.cuda.synchronize()
++            record_timing("train_camera_build_seconds", train_cameras_started)
+             print("Loading Test Cameras")
++            test_cameras_started = time.perf_counter()
+             self.test_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, args, scene_info.is_nerf_synthetic, True)
++            if load_profile is not None:
++                torch.cuda.synchronize()
++            record_timing("test_camera_build_seconds", test_cameras_started)
+ 
+         if self.loaded_iter:
++            model_load_started = time.perf_counter()
+             self.gaussians.load_ply(os.path.join(self.model_path,
+                                                            "point_cloud",
+                                                            "iteration_" + str(self.loaded_iter),
+-                                                           "point_cloud.ply"), args.train_test_exp)
++                                                           "point_cloud.ply"), args.train_test_exp, load_profile)
++            record_timing("model_load_total_seconds", model_load_started)
+         else:
+             self.gaussians.create_from_pcd(scene_info.point_cloud, scene_info.train_cameras, self.cameras_extent)
+ 
+diff --git a/scene/cameras.py b/scene/cameras.py
+index 63161b9..fd04f14 100644
+--- a/scene/cameras.py
++++ b/scene/cameras.py
+@@ -20,7 +20,8 @@ class Camera(nn.Module):
+     def __init__(self, resolution, colmap_id, R, T, FoVx, FoVy, depth_params, image, invdepthmap,
+                  image_name, uid,
+                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda",
+-                 train_test_exp = False, is_test_dataset = False, is_test_view = False
++                 train_test_exp = False, is_test_dataset = False, is_test_view = False,
++                 keep_gt_on_cpu = False
+                  ):
+         super(Camera, self).__init__()
+ 
+@@ -39,13 +40,18 @@ class Camera(nn.Module):
+             print(f"[Warning] Custom device {data_device} failed, fallback to default cuda device" )
+             self.data_device = torch.device("cuda")
+ 
++        # Rendering only needs the image dimensions; the reference image,
++        # alpha mask, and optional depth map are not inputs to inference.
++        # Keep them on CPU when measuring renderer memory without GT overhead.
++        self.gt_image_device = torch.device("cpu") if keep_gt_on_cpu else self.data_device
++
+         resized_image_rgb = PILtoTorch(image, resolution)
+         gt_image = resized_image_rgb[:3, ...]
+         self.alpha_mask = None
+         if resized_image_rgb.shape[0] == 4:
+-            self.alpha_mask = resized_image_rgb[3:4, ...].to(self.data_device)
++            self.alpha_mask = resized_image_rgb[3:4, ...].to(self.gt_image_device)
+         else: 
+-            self.alpha_mask = torch.ones_like(resized_image_rgb[0:1, ...].to(self.data_device))
++            self.alpha_mask = torch.ones_like(resized_image_rgb[0:1, ...].to(self.gt_image_device))
+ 
+         if train_test_exp and is_test_view:
+             if is_test_dataset:
+@@ -53,7 +59,7 @@ class Camera(nn.Module):
+             else:
+                 self.alpha_mask[..., self.alpha_mask.shape[-1] // 2:] = 0
+ 
+-        self.original_image = gt_image.clamp(0.0, 1.0).to(self.data_device)
++        self.original_image = gt_image.clamp(0.0, 1.0).to(self.gt_image_device)
+         self.image_width = self.original_image.shape[2]
+         self.image_height = self.original_image.shape[1]
+ 
+@@ -75,7 +81,7 @@ class Camera(nn.Module):
+ 
+             if self.invdepthmap.ndim != 2:
+                 self.invdepthmap = self.invdepthmap[..., 0]
+-            self.invdepthmap = torch.from_numpy(self.invdepthmap[None]).to(self.data_device)
++            self.invdepthmap = torch.from_numpy(self.invdepthmap[None]).to(self.gt_image_device)
+ 
+         self.zfar = 100.0
+         self.znear = 0.01
+@@ -100,4 +106,3 @@ class MiniCam:
+         self.full_proj_transform = full_proj_transform
+         view_inv = torch.inverse(self.world_view_transform)
+         self.camera_center = view_inv[3][:3]
+-
+diff --git a/scene/gaussian_model.py b/scene/gaussian_model.py
+index 473887d..c4dd576 100644
+--- a/scene/gaussian_model.py
++++ b/scene/gaussian_model.py
+@@ -15,6 +15,7 @@ from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotati
+ from torch import nn
+ import os
+ import json
++import time
+ from utils.system_utils import mkdir_p
+ from plyfile import PlyData, PlyElement
+ from utils.sh_utils import RGB2SH
+@@ -260,8 +261,14 @@ class GaussianModel:
+         optimizable_tensors = self.replace_tensor_to_optimizer(opacities_new, "opacity")
+         self._opacity = optimizable_tensors["opacity"]
+ 
+-    def load_ply(self, path, use_train_test_exp = False):
++    def load_ply(self, path, use_train_test_exp = False, load_profile = None):
++        def record_timing(name, started):
++            if load_profile is not None:
++                load_profile[name] = time.perf_counter() - started
++
++        ply_read_started = time.perf_counter()
+         plydata = PlyData.read(path)
++        record_timing("model_ply_read_seconds", ply_read_started)
+         if use_train_test_exp:
+             exposure_file = os.path.join(os.path.dirname(path), os.pardir, os.pardir, "exposure.json")
+             if os.path.exists(exposure_file):
+@@ -273,6 +280,7 @@ class GaussianModel:
+                 print(f"No exposure to be loaded at {exposure_file}")
+                 self.pretrained_exposures = None
+ 
++        attribute_unpack_started = time.perf_counter()
+         xyz = np.stack((np.asarray(plydata.elements[0]["x"]),
+                         np.asarray(plydata.elements[0]["y"]),
+                         np.asarray(plydata.elements[0]["z"])),  axis=1)
+@@ -303,13 +311,18 @@ class GaussianModel:
+         rots = np.zeros((xyz.shape[0], len(rot_names)))
+         for idx, attr_name in enumerate(rot_names):
+             rots[:, idx] = np.asarray(plydata.elements[0][attr_name])
++        record_timing("model_attribute_unpack_seconds", attribute_unpack_started)
+ 
++        cuda_upload_started = time.perf_counter()
+         self._xyz = nn.Parameter(torch.tensor(xyz, dtype=torch.float, device="cuda").requires_grad_(True))
+         self._features_dc = nn.Parameter(torch.tensor(features_dc, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
+         self._features_rest = nn.Parameter(torch.tensor(features_extra, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
+         self._opacity = nn.Parameter(torch.tensor(opacities, dtype=torch.float, device="cuda").requires_grad_(True))
+         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
+         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
++        if load_profile is not None:
++            torch.cuda.synchronize()
++        record_timing("model_cuda_upload_seconds", cuda_upload_started)
+ 
+         self.active_sh_degree = self.max_sh_degree
+ 
+diff --git a/submodules/diff-gaussian-rasterization b/submodules/diff-gaussian-rasterization
+--- a/submodules/diff-gaussian-rasterization
++++ b/submodules/diff-gaussian-rasterization
+@@ -1 +1 @@
+-Subproject commit 9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0
++Subproject commit 9c5c2028f6fbee2be239bc4c9421ff894fe4fbe0-dirty
+diff --git a/utils/camera_utils.py b/utils/camera_utils.py
+index 590b1e6..24b6723 100644
+--- a/utils/camera_utils.py
++++ b/utils/camera_utils.py
+@@ -64,7 +64,8 @@ def loadCam(args, id, cam_info, resolution_scale, is_nerf_synthetic, is_test_dat
+                   FoVx=cam_info.FovX, FoVy=cam_info.FovY, depth_params=cam_info.depth_params,
+                   image=image, invdepthmap=invdepthmap,
+                   image_name=cam_info.image_name, uid=id, data_device=args.data_device,
+-                  train_test_exp=args.train_test_exp, is_test_dataset=is_test_dataset, is_test_view=cam_info.is_test)
++                  train_test_exp=args.train_test_exp, is_test_dataset=is_test_dataset, is_test_view=cam_info.is_test,
++                  keep_gt_on_cpu=getattr(args, "keep_gt_on_cpu", False))
+ 
+ def cameraList_from_camInfos(cam_infos, resolution_scale, args, is_nerf_synthetic, is_test_dataset):
+     camera_list = []
+@@ -94,4 +95,4 @@ def camera_to_JSON(id, camera : Camera):
+         'fy' : fov2focal(camera.FovY, camera.height),
+         'fx' : fov2focal(camera.FovX, camera.width)
+     }
+-    return camera_entry
+\ No newline at end of file
++    return camera_entry
+

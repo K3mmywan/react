@@ -1,0 +1,32 @@
+{
+  "schema": "react.hpca.environment.v1",
+  "reference_platform": {
+    "os": "Ubuntu 24.04",
+    "gpu": "NVIDIA GeForce RTX 3090 24 GB",
+    "driver": "595.84",
+    "gcc": "12.4.0",
+    "cmake": "3.28.3",
+    "ninja": "1.11.1",
+    "ffmpeg": "6.1.1"
+  },
+  "cuda": {
+    "baseline_system_toolkit": "12.1",
+    "react_toolkit": "13.0"
+  },
+  "codecs": {
+    "video_codec_sdk_api": "13.0",
+    "nvtt": "3.2.5",
+    "nvtt_header_version": 30205
+  },
+  "metric_packages": {
+    "Pillow": "9.5.0",
+    "nvidia-ml-py": "12.560.30"
+  },
+  "react_python": {
+    "python": "3.10.20",
+    "torch": "2.10.0",
+    "torchvision": "0.25.0",
+    "torchaudio": "2.10.0",
+    "cuda_wheel": "cu130"
+  }
+}

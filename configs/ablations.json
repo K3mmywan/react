@@ -1,0 +1,28 @@
+{
+  "schema": "react.hpca.ablations.v1",
+  "scope": ["mipnerf360"],
+  "configs": {
+    "video_only": {
+      "xyz": "fp16",
+      "sh0_15_opacity_scale_rotation": "hevc",
+      "selection": "QP=13 candidate nearest 10 percent"
+    },
+    "texture_bc7": {
+      "xyz": "fp16",
+      "all_other_fields": "bc7_texture",
+      "rate": "true_rate_no_forced_10_percent"
+    },
+    "texture_bc1": {
+      "xyz": "fp16",
+      "all_other_fields": "bc1_texture",
+      "rate": "true_rate_no_forced_10_percent"
+    },
+    "react": {
+      "xyz": "fp16",
+      "high_order_sh": "bc1_texture",
+      "attributes": "lossless_hevc_nvdec",
+      "rate": "true_rate"
+    }
+  }
+}
+

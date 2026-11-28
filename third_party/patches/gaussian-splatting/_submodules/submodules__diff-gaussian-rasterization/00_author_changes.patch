@@ -1,0 +1,273 @@
+diff --git a/cuda_rasterizer/forward.cu b/cuda_rasterizer/forward.cu
+index c5e01dd..467b559 100644
+--- a/cuda_rasterizer/forward.cu
++++ b/cuda_rasterizer/forward.cu
+@@ -482,3 +482,63 @@ void FORWARD::preprocess(int P, int D, int M,
+ 		antialiasing
+ 		);
+ }
++
++template<int C>
++__global__ void preprocessRawStreamBatchCUDA(
++	int offset, int count, const float* xyz, const float* shs, const float* raw,
++	bool* clamped, const float* viewmatrix, const float* projmatrix, const glm::vec3* cam_pos,
++	int W, int H, float focal_x, float focal_y, float tan_fovx, float tan_fovy,
++	int* radii, float2* means2D, float* depths, float* cov3Ds, float* rgb,
++	float4* conic_opacity, dim3 grid, uint32_t* tiles_touched, bool prefiltered, bool antialiasing)
++{
++	const int local = blockIdx.x * blockDim.x + threadIdx.x;
++	if (local >= count) return;
++	const int idx = offset + local;
++	radii[idx] = 0; tiles_touched[idx] = 0;
++	float3 p_view;
++	if (!in_frustum(local, xyz, viewmatrix, projmatrix, prefiltered, p_view)) return;
++	const float* point = xyz + 3 * local;
++	const float3 p_orig = {point[0], point[1], point[2]};
++	const float4 p_hom = transformPoint4x4(p_orig, projmatrix);
++	const float p_w = 1.0f / (p_hom.w + 0.0000001f);
++	const float3 p_proj = {p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w};
++	const float* r = raw + 8 * local;
++	const glm::vec3 scale = {expf(r[1]), expf(r[2]), expf(r[3])};
++	const float norm = sqrtf(r[4]*r[4]+r[5]*r[5]+r[6]*r[6]+r[7]*r[7]);
++	const float inv_norm = 1.f / fmaxf(norm, 1e-12f);
++	const glm::vec4 rotation = {r[4]*inv_norm, r[5]*inv_norm, r[6]*inv_norm, r[7]*inv_norm};
++	computeCov3D(scale, 1.f, rotation, cov3Ds + 6 * idx);
++	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3Ds + 6 * idx, viewmatrix);
++	const float det_cov = cov.x * cov.z - cov.y * cov.y;
++	cov.x += 0.3f; cov.z += 0.3f;
++	const float det = cov.x * cov.z - cov.y * cov.y;
++	if (det == 0.f) return;
++	float convolution = 1.f;
++	if (antialiasing) convolution = sqrtf(fmaxf(0.000025f, det_cov / det));
++	const float3 conic = {cov.z / det, -cov.y / det, cov.x / det};
++	const float mid = .5f * (cov.x + cov.z);
++	const float lambda1 = mid + sqrtf(max(.1f, mid * mid - det));
++	const float lambda2 = mid - sqrtf(max(.1f, mid * mid - det));
++	const float radius = ceilf(3.f * sqrtf(max(lambda1, lambda2)));
++	const float2 point_image = {ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H)};
++	uint2 rect_min, rect_max; getRect(point_image, radius, rect_min, rect_max, grid);
++	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0) return;
++	glm::vec3 color = computeColorFromSH(local, 3, 16, (glm::vec3*)xyz, *cam_pos, shs, clamped + 3 * offset);
++	rgb[3*idx] = color.x; rgb[3*idx+1] = color.y; rgb[3*idx+2] = color.z;
++	depths[idx] = p_view.z; radii[idx] = radius; means2D[idx] = point_image;
++	conic_opacity[idx] = {conic.x, conic.y, conic.z, (1.f/(1.f+expf(-r[0]))) * convolution};
++	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
++}
++
++void FORWARD::preprocess_raw_stream_batch(
++	int offset, int count, const float* xyz, const float* sh, const float* raw, bool* clamped,
++	const float* viewmatrix, const float* projmatrix, const glm::vec3* cam_pos, const int W, int H,
++	const float focal_x, float focal_y, const float tan_fovx, float tan_fovy, int* radii,
++	float2* means2D, float* depths, float* cov3Ds, float* rgb, float4* conic_opacity,
++	const dim3 grid, uint32_t* tiles_touched, bool prefiltered, bool antialiasing, cudaStream_t stream)
++{
++	preprocessRawStreamBatchCUDA<NUM_CHANNELS><<<(count + 255) / 256, 256, 0, stream>>>(
++		offset, count, xyz, sh, raw, clamped, viewmatrix, projmatrix, cam_pos, W, H,
++		focal_x, focal_y, tan_fovx, tan_fovy, radii, means2D, depths, cov3Ds, rgb,
++		conic_opacity, grid, tiles_touched, prefiltered, antialiasing);
++}
+diff --git a/cuda_rasterizer/forward.h b/cuda_rasterizer/forward.h
+index 5b18005..5b44863 100644
+--- a/cuda_rasterizer/forward.h
++++ b/cuda_rasterizer/forward.h
+@@ -48,6 +48,16 @@ namespace FORWARD
+ 		bool prefiltered,
+ 		bool antialiasing);
+ 
++	void preprocess_raw_stream_batch(
++		int batch_offset, int batch_count, const float* xyz_batch,
++		const float* sh_batch, const float* raw_other_batch, bool* clamped,
++		const float* viewmatrix, const float* projmatrix, const glm::vec3* cam_pos,
++		const int W, int H, const float focal_x, float focal_y,
++		const float tan_fovx, float tan_fovy, int* radii, float2* means2D,
++		float* depths, float* cov3Ds, float* rgb, float4* conic_opacity,
++		const dim3 grid, uint32_t* tiles_touched, bool prefiltered,
++		bool antialiasing, cudaStream_t stream);
++
+ 	// Main rasterization method.
+ 	void render(
+ 		const dim3 grid, dim3 block,
+diff --git a/cuda_rasterizer/rasterizer.h b/cuda_rasterizer/rasterizer.h
+index 64afdee..a848821 100644
+--- a/cuda_rasterizer/rasterizer.h
++++ b/cuda_rasterizer/rasterizer.h
+@@ -54,6 +54,17 @@ namespace CudaRasterizer
+ 			int* radii = nullptr,
+ 			bool debug = false);
+ 
++		static void preprocessRawStreamBatch(
++			int P, int offset, int count, const float* xyz, const float* sh,
++			const float* raw, const float* viewmatrix, const float* projmatrix,
++			const float* cam_pos, float tan_fovx, float tan_fovy, int width, int height,
++			bool prefiltered, bool antialiasing, char* geometry_buffer, int* radii, bool debug=false);
++
++		static int finishRawStream(
++			std::function<char* (size_t)> binningBuffer, std::function<char* (size_t)> imageBuffer,
++			int P, const float* background, int width, int height, char* geometry_buffer,
++			int* radii, float* out_color, float* depth, bool debug=false);
++
+ 		static void backward(
+ 			const int P, int D, int M, int R,
+ 			const float* background,
+diff --git a/cuda_rasterizer/rasterizer_impl.cu b/cuda_rasterizer/rasterizer_impl.cu
+index 41c4ed3..eeb1587 100644
+--- a/cuda_rasterizer/rasterizer_impl.cu
++++ b/cuda_rasterizer/rasterizer_impl.cu
+@@ -340,6 +340,52 @@ int CudaRasterizer::Rasterizer::forward(
+ 	return num_rendered;
+ }
+ 
++void CudaRasterizer::Rasterizer::preprocessRawStreamBatch(
++	int P, int offset, int count, const float* xyz, const float* sh, const float* raw,
++	const float* viewmatrix, const float* projmatrix, const float* cam_pos,
++	float tan_fovx, float tan_fovy, int width, int height, bool prefiltered,
++	bool antialiasing, char* geometry_buffer, int* radii, bool debug)
++{
++	char* ptr = geometry_buffer;
++	GeometryState geom = GeometryState::fromChunk(ptr, P);
++	const float focal_x = width / (2.f * tan_fovx), focal_y = height / (2.f * tan_fovy);
++	const dim3 grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
++	CHECK_CUDA(FORWARD::preprocess_raw_stream_batch(offset, count, xyz, sh, raw, geom.clamped,
++		viewmatrix, projmatrix, (glm::vec3*)cam_pos, width, height, focal_x, focal_y,
++		tan_fovx, tan_fovy, radii, geom.means2D, geom.depths, geom.cov3D, geom.rgb,
++		geom.conic_opacity, grid, geom.tiles_touched, prefiltered, antialiasing, 0), debug)
++}
++
++int CudaRasterizer::Rasterizer::finishRawStream(
++	std::function<char* (size_t)> binningBuffer, std::function<char* (size_t)> imageBuffer,
++	int P, const float* background, int width, int height, char* geometry_buffer,
++	int* radii, float* out_color, float* depth, bool debug)
++{
++	char* ptr = geometry_buffer;
++	GeometryState geom = GeometryState::fromChunk(ptr, P);
++	const dim3 grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1), block(BLOCK_X, BLOCK_Y, 1);
++	char* image_ptr = imageBuffer(required<ImageState>(width * height));
++	ImageState image = ImageState::fromChunk(image_ptr, width * height);
++	CHECK_CUDA(cub::DeviceScan::InclusiveSum(geom.scanning_space, geom.scan_size, geom.tiles_touched, geom.point_offsets, P), debug)
++	int num; CHECK_CUDA(cudaMemcpy(&num, geom.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
++	char* binning_ptr = binningBuffer(required<BinningState>(num));
++	BinningState binning = BinningState::fromChunk(binning_ptr, num);
++	duplicateWithKeys<<<(P+255)/256,256>>>(P, geom.means2D, geom.depths, geom.point_offsets,
++		binning.point_list_keys_unsorted, binning.point_list_unsorted, radii, grid)
++	CHECK_CUDA(, debug)
++	const int bit = getHigherMsb(grid.x * grid.y);
++	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(binning.list_sorting_space, binning.sorting_size,
++		binning.point_list_keys_unsorted, binning.point_list_keys, binning.point_list_unsorted,
++		binning.point_list, num, 0, 32 + bit), debug)
++	CHECK_CUDA(cudaMemset(image.ranges, 0, grid.x * grid.y * sizeof(uint2)), debug);
++	if (num > 0) identifyTileRanges<<<(num+255)/256,256>>>(num, binning.point_list_keys, image.ranges);
++	CHECK_CUDA(, debug)
++	CHECK_CUDA(FORWARD::render(grid, block, image.ranges, binning.point_list, width, height,
++		geom.means2D, geom.rgb, geom.conic_opacity, image.accum_alpha, image.n_contrib,
++		background, out_color, geom.depths, depth), debug)
++	return num;
++}
++
+ // Produce necessary gradients for optimization, corresponding
+ // to forward render pass
+ void CudaRasterizer::Rasterizer::backward(
+diff --git a/cuda_rasterizer/rasterizer_impl.h b/cuda_rasterizer/rasterizer_impl.h
+index bc3f0ec..3b78872 100644
+--- a/cuda_rasterizer/rasterizer_impl.h
++++ b/cuda_rasterizer/rasterizer_impl.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <cstddef>
++#include <cstdint>
+ #include <iostream>
+ #include <vector>
+ #include "rasterizer.h"
+diff --git a/ext.cpp b/ext.cpp
+index d768779..d70d457 100644
+--- a/ext.cpp
++++ b/ext.cpp
+@@ -14,6 +14,9 @@
+ 
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+   m.def("rasterize_gaussians", &RasterizeGaussiansCUDA);
++  m.def("raw_stream_begin", &RawStreamBeginCUDA);
++  m.def("raw_stream_preprocess_batch", &RawStreamPreprocessBatchCUDA);
++  m.def("raw_stream_finish", &RawStreamFinishCUDA);
+   m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA);
+   m.def("mark_visible", &markVisible);
+-}
+\ No newline at end of file
++}
+diff --git a/rasterize_points.cu b/rasterize_points.cu
+index e625c19..c08b6be 100644
+--- a/rasterize_points.cu
++++ b/rasterize_points.cu
+@@ -20,6 +20,7 @@
+ #include <memory>
+ #include "cuda_rasterizer/config.h"
+ #include "cuda_rasterizer/rasterizer.h"
++#include "cuda_rasterizer/rasterizer_impl.h"
+ #include <fstream>
+ #include <string>
+ #include <functional>
+@@ -123,6 +124,41 @@ RasterizeGaussiansCUDA(
+   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer, out_invdepth);
+ }
+ 
++std::tuple<torch::Tensor, torch::Tensor> RawStreamBeginCUDA(int P)
++{
++	torch::Device device(torch::kCUDA); torch::TensorOptions byte_opts(torch::kByte);
++	auto int_opts = torch::TensorOptions().dtype(torch::kInt32).device(device);
++	auto geometry = torch::empty({(long long)CudaRasterizer::required<CudaRasterizer::GeometryState>(P)}, byte_opts.device(device));
++	auto radii = torch::zeros({P}, int_opts);
++	return std::make_tuple(geometry, radii);
++}
++
++void RawStreamPreprocessBatchCUDA(const torch::Tensor& geometry, const torch::Tensor& radii,
++	int P, int offset, const torch::Tensor& xyz, const torch::Tensor& sh, const torch::Tensor& raw,
++	const torch::Tensor& viewmatrix, const torch::Tensor& projmatrix, float tanfovx, float tanfovy,
++	int H, int W, const torch::Tensor& campos, bool prefiltered, bool antialiasing, bool debug)
++{
++	const int count = xyz.size(0);
++	if (count == 0 || offset < 0 || offset + count > P || xyz.numel() != count*3 || sh.numel() != count*48 || raw.numel() != count*8) AT_ERROR("invalid raw stream batch");
++	CudaRasterizer::Rasterizer::preprocessRawStreamBatch(P, offset, count,
++		xyz.contiguous().data_ptr<float>(), sh.contiguous().data_ptr<float>(), raw.contiguous().data_ptr<float>(),
++		viewmatrix.contiguous().data_ptr<float>(), projmatrix.contiguous().data_ptr<float>(), campos.contiguous().data_ptr<float>(),
++		tanfovx, tanfovy, W, H, prefiltered, antialiasing,
++		reinterpret_cast<char*>(geometry.contiguous().data_ptr()), radii.contiguous().data_ptr<int>(), debug);
++}
++
++std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
++RawStreamFinishCUDA(const torch::Tensor& background, const torch::Tensor& geometry, const torch::Tensor& radii, int P, int H, int W, bool debug)
++{
++	auto float_opts = background.options().dtype(torch::kFloat32); torch::Device device(torch::kCUDA); torch::TensorOptions byte_opts(torch::kByte);
++	auto color = torch::full({NUM_CHANNELS,H,W},0.f,float_opts); auto depth=torch::full({1,H,W},0.f,float_opts);
++	auto binning=torch::empty({0},byte_opts.device(device)); auto image=torch::empty({0},byte_opts.device(device));
++	auto binning_fn=resizeFunctional(binning); auto image_fn=resizeFunctional(image);
++	int num=CudaRasterizer::Rasterizer::finishRawStream(binning_fn,image_fn,P,background.contiguous().data_ptr<float>(),W,H,
++		reinterpret_cast<char*>(geometry.contiguous().data_ptr()),radii.contiguous().data_ptr<int>(),color.contiguous().data_ptr<float>(),depth.contiguous().data_ptr<float>(),debug);
++	return std::make_tuple(num,color,radii,depth,geometry,binning,image);
++}
++
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+  RasterizeGaussiansBackwardCUDA(
+  	const torch::Tensor& background,
+diff --git a/rasterize_points.h b/rasterize_points.h
+index 82cbd4f..86b2564 100644
+--- a/rasterize_points.h
++++ b/rasterize_points.h
+@@ -38,6 +38,16 @@ RasterizeGaussiansCUDA(
+ 	const bool antialiasing,
+ 	const bool debug);
+ 
++std::tuple<torch::Tensor, torch::Tensor> RawStreamBeginCUDA(int P);
++void RawStreamPreprocessBatchCUDA(const torch::Tensor& geometry, const torch::Tensor& radii,
++	int P, int offset, const torch::Tensor& xyz, const torch::Tensor& sh,
++	const torch::Tensor& raw, const torch::Tensor& viewmatrix, const torch::Tensor& projmatrix,
++	float tanfovx, float tanfovy, int H, int W, const torch::Tensor& campos,
++	bool prefiltered, bool antialiasing, bool debug);
++std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
++RawStreamFinishCUDA(const torch::Tensor& background, const torch::Tensor& geometry,
++	const torch::Tensor& radii, int P, int H, int W, bool debug);
++
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+  RasterizeGaussiansBackwardCUDA(
+  	const torch::Tensor& background,
+

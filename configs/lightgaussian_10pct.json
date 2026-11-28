@@ -1,0 +1,12 @@
+{
+  "schema": "react.hpca.lightgaussian.v1",
+  "rate_policy": "fixed prune plus VQ configuration; no rate search",
+  "prune_type": "v_important_score",
+  "v_pow": 0.1,
+  "prune_percent": 0.30,
+  "prune_decay": 1.0,
+  "prune_iterations": 5000,
+  "vq_ratio": 0.95,
+  "codebook_size": 8192,
+  "vq_iterations": 1000
+}
