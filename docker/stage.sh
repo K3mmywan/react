@@ -69,11 +69,13 @@ if [[ "${AE_RELOCATE:-0}" == 1 ]]; then
     pack_env() {
         local source=$1 output=$2 prefix=$3
         echo "Relocating ${source##*/} to $prefix"
+        # The pinned metrics stack replaces some Conda files through pip.
         conda-pack --prefix "$source" --dest-prefix "$prefix" \
-            --format no-archive --output "$output" \
+            --format no-archive --output "$output" --ignore-missing-files \
             --exclude '.condarc*' --exclude '*/__pycache__/*'
     }
     pack_env "$conda_root" "$context/conda" "$AE_CONDA_PREFIX"
+    mkdir -p "$context/conda/envs"
     for env in "${envs[@]}"; do
         pack_env "$conda_root/envs/$env" "$context/conda/envs/$env" "$AE_CONDA_PREFIX/envs/$env"
     done
@@ -82,6 +84,40 @@ if [[ "${AE_RELOCATE:-0}" == 1 ]]; then
     cp -p "$bc_tool" "$bc_tool.relocated"
     patchelf --set-rpath '$ORIGIN/../../../.react-build-deps/nvtt-3.2.5' "$bc_tool.relocated"
     mv "$bc_tool.relocated" "$bc_tool"
+
+    # Strip source-machine paths from provenance records without editing the
+    # original environments or checkpoints hard-linked into the context.
+    python3 - "$app" "$context/conda" "$root" "$conda_root" "$AE_CONDA_PREFIX" <<'PY'
+import sys
+from itertools import chain
+from pathlib import Path
+
+app, conda, source_project, source_conda, target_conda = sys.argv[1:]
+app, conda = Path(app), Path(conda)
+mappings = (
+    (source_conda + "/", target_conda + "/"),
+    (source_project + "/", "/opt/react/"),
+    (str(Path.home()) + "/", "/build/"),
+)
+records = chain(
+    (app / "checkpoints").rglob("*.json"),
+    conda.glob("conda-meta/*"),
+    conda.glob("envs/*/conda-meta/*"),
+    conda.rglob("direct_url.json"),
+)
+for path in records:
+    if not path.is_file() or path.is_symlink():
+        continue
+    original = path.read_bytes()
+    cleaned = original
+    for old, new in mappings:
+        cleaned = cleaned.replace(old.encode(), new.encode())
+    if cleaned != original:
+        temporary = path.with_name(path.name + ".relocated")
+        temporary.write_bytes(cleaned)
+        temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
+PY
 else
     copy_tree "$conda_root" "$context/conda" "${filters[@]}" --exclude=/pkgs --exclude=/envs --exclude='/.condarc*'
     for env in "${envs[@]}"; do
