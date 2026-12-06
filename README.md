@@ -8,9 +8,8 @@ Artifact evaluators can start with [Artifact Evaluation](#artifact-evaluation-re
 
 ## Artifact Evaluation (Reviewers)
 
-The artifact reproduces **TABLE IX** (performance comparison) on Tanks &
-Temples, Deep Blending, and Mip-NeRF 360, and **TABLE XII** (compression ablation)
-on Mip-NeRF 360. TABLE IX uses unpruned REACT by default. Mill 19 and MatrixCity
+The artifact reproduces **TABLE IV** (performance comparison) and **TABLE VI** (compression ablation) on Tanks & Temples, Deep Blending,
+and Mip-NeRF 360. TABLE IV uses unpruned REACT by default. Mill 19 and MatrixCity
 are outside the evaluation scope because of their memory and runtime requirements.
 
 Use a Linux x86-64 host with Docker and NVIDIA Container Toolkit. The reference
@@ -26,6 +25,10 @@ cd react
 docker pull cjtkemmy/react:latest
 export AE_IMAGE=cjtkemmy/react:latest
 ```
+
+The nine-row TABLE VI requires an image built from this revision. If your
+image still produces 27 rows, use the maintainer build below and set `AE_IMAGE`
+to the rebuilt image tag.
 
 If Docker requires elevated privileges, use `sudo docker pull` and export
 `AE_DOCKER_SUDO=1` in the same shell. The image includes the method environments,
@@ -60,13 +63,15 @@ in the same shell:
 
 The launcher runs the script inside the container with GPU access. The script
 checks the runtime environment, prepares all three datasets, then runs
-**TABLE IX** followed by **TABLE XII**. Missing datasets are downloaded into
+**TABLE IV** followed by **TABLE VI**. Missing datasets are downloaded into
 `datasets/data/` on the host. To reuse a local dataset tree, set
 `ARTIFACT_DATA_ROOT` to the parent of the scene directories.
 
 The launcher keeps results on the host. The script prints the paths to
-`table_ix.csv` (21 rows) and `table_xii.csv` (27 rows) in a new
+`table_iv.csv` (21 rows) and `table_vi.csv` (9 rows) in a new
 `runs/reproduce_all.*/` directory alongside the setup and table logs.
+TABLE VI identifies rows by `dataset` and `variant` and exports `psnr`, `storage_mb`, `memory_gb`, `csl` (s), and
+`fps`, each to two decimal places.
 Per-scene measurements and logs are under `runs/tables/`. See the
 [artifact evaluation guide](ARTIFACT_EVALUATION.md) for the measurement protocol
 and the [artifact manifest](MANIFEST.md) for release contents.
@@ -78,25 +83,25 @@ ran the full evaluation, reuse the datasets it prepared and skip the
 `artifact.py dataset` commands below. For a fresh checkout, each example
 prepares the dataset it needs.
 
-**TABLE IX** selects a row by dataset and method. This example evaluates REACT
+**TABLE IV** selects a row by dataset and method. This example evaluates REACT
 on Truck and Train and reports their average:
 
 ```bash
 ./docker/run.sh python artifact.py dataset --dataset tanksandtemples
-./docker/run.sh python table_ix.py \
+./docker/run.sh python table_iv.py \
   --dataset tanksandtemples --method react
 ```
 
-**TABLE XII** selects a row by scene and variant. This example evaluates
-Texture-only on Bonsai:
+**TABLE VI** selects a row by dataset and variant. This example evaluates
+Texture-only (BC1) across all Mip-NeRF 360 scenes:
 
 ```bash
 ./docker/run.sh python artifact.py dataset --dataset mipnerf360
-./docker/run.sh python table_xii.py \
-  --scene bonsai --variant texture_only
+./docker/run.sh python table_vi.py \
+  --dataset mipnerf360 --variant texture_only
 ```
 
-Each example saves its CSV under `runs/tables/`. Add `--scene` to TABLE IX
+Each example saves its CSV under `runs/tables/`. Add `--scene` to either driver
 for a single-scene diagnostic, or use `--repeats 1` with either driver for a
 shorter verification run. To preview the full evaluation plan, run
 `./docker/run.sh ./reproduce_all.sh --dry-run`. See the

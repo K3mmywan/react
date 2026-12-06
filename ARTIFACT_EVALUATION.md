@@ -1,12 +1,11 @@
-# Reproducing TABLE IX and TABLE XII
+# Reproducing TABLE IV and TABLE VI
 
 The artifact covers the 13 scenes in Tanks & Temples, Deep Blending, and
-Mip-NeRF 360. TABLE IX has 21 rows, and TABLE XII has 27 Mip-NeRF 360
-ablation rows. The scripts select rows using the dataset and method settings
+Mip-NeRF 360. TABLE IV has 21 rows, and TABLE VI has nine ablation rows, one per dataset and variant. The scripts select rows using the dataset and method settings
 in `configs/` and the variant list in the table runner.
 
 Mill 19 and MatrixCity are outside the artifact's reproduction scope because
-reproducing their TABLE IX rows requires substantial memory and runtime.
+reproducing their TABLE IV rows requires substantial memory and runtime.
 
 ## Full reproduction in the supplied image
 
@@ -24,8 +23,8 @@ If Docker requires elevated privileges, use `sudo docker pull` and export
 `AE_DOCKER_SUDO=1`. Run `./docker/run.sh` in the same shell to start
 `./reproduce_all.sh` inside the container. The image includes Python, Conda and the method environments,
 the locked third-party checkouts, the compiled REACT codecs, FCGS's `tmc3`,
-and all [checkpoint packages](checkpoints/README.md), including TABLE XII
-Video-only and Texture-only. The datasets are downloaded separately or reused
+and the bundled [checkpoint packages](checkpoints/README.md). Missing TABLE VI
+Video-only or Texture-only (BC1) packages are encoded from the bundled Vanilla PLYs. The datasets are downloaded separately or reused
 from a host directory. See the [Docker build guide](docker/README.md) to
 rebuild the image.
 
@@ -48,34 +47,34 @@ ARTIFACT_DATA_ROOT=/path/to/scene-directories ./docker/run.sh
 ```
 
 Individual `ARTIFACT_DATA_<DATASET_ID>` variables take precedence over the
-shared root. The script prints the directory containing `table_ix.csv`
-(21 rows), `table_xii.csv` (27 rows), `setup.log`, and both table launch logs.
+shared root. The script prints the directory containing `table_iv.csv`
+(21 rows), `table_vi.csv` (9 rows), `setup.log`, and both table launch logs.
 Per-scene measurements are under `runs/tables/`.
 
 Outside the image, follow the [environment](environment/README.md),
 [checkpoint](checkpoints/README.md), and [dataset](datasets/README.md)
-setup guides before evaluating individual rows. TABLE XII can generate a
+setup guides before evaluating individual rows. TABLE VI can generate a
 missing variant offline from the Vanilla checkpoint.
 
 For a single-row check in a fresh checkout, prepare the relevant dataset
 before invoking the table driver. For example, the following evaluates Truck
-and Train and writes a two-scene average to `runs/tables/table_ix_*/table_ix.csv`:
+and Train and writes a two-scene average to `runs/tables/table_iv_*/table_iv.csv`:
 
 ```bash
 ./docker/run.sh python artifact.py dataset --dataset tanksandtemples
-./docker/run.sh python table_ix.py \
+./docker/run.sh python table_iv.py \
   --dataset tanksandtemples --method react
 ```
 
-## TABLE IX · Performance comparison
+## TABLE IV · Performance comparison
 
 A paper row selects a **dataset and method**. It reports
 the arithmetic mean of all its scenes. Add `--scene` for a single-scene
 diagnostic, or give `--scene` alone to infer the dataset.
 
 ```bash
-python table_ix.py --dataset tanksandtemples --method rdo_gaussian
-python table_ix.py --scene truck --method rdo_gaussian
+python table_iv.py --dataset tanksandtemples --method rdo_gaussian
+python table_iv.py --scene truck --method rdo_gaussian
 ```
 
 | Dataset ID | Scene IDs |
@@ -86,7 +85,7 @@ python table_ix.py --scene truck --method rdo_gaussian
 
 Method IDs are `vanilla_3dgs`, `lightgaussian`, `rdo_gaussian`,
 `compact3dgs`, `fcgs`, `c3dgs`, and `react` (CSV ID `ours`).
-`vanilla` is an alias of `vanilla_3dgs`. TABLE IX REACT defaults to the
+`vanilla` is an alias of `vanilla_3dgs`. TABLE IV REACT defaults to the
 unpruned `react` configuration. The same default applies to
 `artifact.py train`, `evaluate`, and `run`. Use
 `--configuration paper_10pct` with those commands to select the pruned variant.
@@ -94,20 +93,22 @@ RDO-Gaussian's `truck` and `treehill` require an AVX-512-capable
 CPU and PyTorch build. The evaluation launcher selects that CPU path to
 reconstruct the entropy tables used by those checkpoints.
 
-## TABLE XII · Mip-NeRF 360 ablation
+## TABLE VI · Compression ablation
 
-A paper row selects a **scene and variant**. The dataset is `mipnerf360`.
+A paper row selects a **dataset and variant** and averages all scenes in that
+dataset. The nine rows cover all three datasets and three variants. Use
+`--scene` for a single-scene diagnostic.
 
 ```bash
-python table_xii.py --scene bicycle --variant video_only
-python table_xii.py --scene bonsai --variant texture_only
-python table_xii.py --scene garden --variant react
+python table_vi.py --dataset mipnerf360 --variant video_only
+python table_vi.py --dataset tanksandtemples --variant texture_only
+python table_vi.py --dataset deepblending --variant react
 ```
 
 | Variant ID | Package |
 | --- | --- |
 | `video_only` | FP16 XYZ with HEVC for all SH and remaining attributes, using the offline QP 13 settings |
-| `texture_only` | FP16 XYZ with BC7 textures for SH and remaining attributes |
+| `texture_only` | FP16 XYZ with BC1 textures for SH and remaining attributes |
 | `react` | FP16 XYZ, BC1 for higher-order SH, and lossless HEVC for the remaining attributes |
 
 The script reuses an installed ablation package if one is available. REACT
@@ -135,8 +136,11 @@ directory. Allow disk space for the offline raw sequences.
 
 All methods use the same test-camera split and resolution for a given scene.
 Ground truth comes from the camera manifest and is resized with Pillow
-BICUBIC. Quality uses the shared RGB8 PSNR/SSIM/LPIPS-VGG path. TABLE XII
-reports PSNR alongside storage and runtime.
+BICUBIC. Quality uses the shared RGB8 PSNR/SSIM/LPIPS-VGG path. TABLE VI
+exports `dataset` and `variant` followed by five metric columns: `psnr`,
+`storage_mb`, `memory_gb`, `csl` (s), and `fps`. Each value is rounded to two decimal places. The full CSV orders
+datasets as Tanks & Temples, Deep Blending, and Mip-NeRF 360, with Video-only,
+Texture-only (BC1), and REACT within each dataset. Filters preserve this order.
 
 Storage sums the deployment files in decimal MB. CSL runs from model I/O
 through the first synchronized render. Memory is the incremental NVML peak

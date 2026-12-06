@@ -14,13 +14,13 @@ from .config import ROOT, canonical_dataset, canonical_method, dataset, dataset_
 from .results import METRICS, average_row, read_jsonl
 from .runner import execute
 
-IX_DATASETS = ("tanksandtemples", "deepblending", "mipnerf360")
-VARIANTS = {"video_only": "video_only", "texture_only": "texture_bc7", "react": "react"}
-XII_METRICS = ("psnr", "storage_mb", "memory_gb", "csl_s", "fps")
+IV_DATASETS = ("tanksandtemples", "deepblending", "mipnerf360")
+VARIANTS = {"video_only": "video_only", "texture_only": "texture_bc1", "react": "react"}
+VI_METRICS = ("psnr", "storage_mb", "memory_gb", "csl", "fps")
 
 
-def format_csv_row(row: dict) -> dict:
-    return {**row, **{key: f"{float(row[key]):.2f}" for key in METRICS if row.get(key) not in (None, "")}}
+def format_csv_row(row: dict, metrics: tuple[str, ...] = METRICS) -> dict:
+    return {**row, **{key: f"{float(row[key]):.2f}" for key in metrics if row.get(key) not in (None, "")}}
 
 
 def normalize(value: str) -> str:
@@ -85,14 +85,14 @@ def reproduce_scene(args, run_root: Path, dataset_name: str, scene: str, method:
 
 
 def main(table: str) -> int:
-    ix = table == "ix"
+    performance = table == "iv"
     parser = argparse.ArgumentParser(description=f"Reproduce rows of paper TABLE {table.upper()}.")
     parser.add_argument("--dataset", help="dataset ID, or infer from --scene")
-    parser.add_argument("--scene", help="scene ID. For TABLE IX this measures one scene for diagnostics.")
-    if ix:
+    parser.add_argument("--scene", help="scene ID for a single-scene diagnostic")
+    if performance:
         parser.add_argument("--method", help="method ID, such as react, vanilla, or fcgs")
     else:
-        parser.add_argument("--variant", help="video_only, texture_only, or react")
+        parser.add_argument("--variant", help="video_only, texture_only (BC1), or react")
     parser.add_argument("--data-root", type=Path, help="directory containing the scene folders")
     parser.add_argument("--checkpoint-root", type=Path, default=ROOT / "checkpoints")
     parser.add_argument("--vanilla-root", type=Path, help="small-scene Vanilla checkpoint directory")
@@ -113,10 +113,10 @@ def main(table: str) -> int:
     selected_dataset = checked_option(parser, canonical_dataset, args.dataset)
     scene = normalize(args.scene) if args.scene else None
 
-    if ix:
+    if performance:
         selected_method = checked_option(parser, canonical_method, args.method)
         methods = read_json("configs/methods.json")["methods"]
-        rows = [(name, method) for name in IX_DATASETS
+        rows = [(name, method) for name in IV_DATASETS
                 if (not selected_dataset or name == selected_dataset)
                 and (not scene or scene in dataset(name)["scenes"])
                 for method, spec in methods.items()
@@ -126,10 +126,11 @@ def main(table: str) -> int:
         variant = normalize(args.variant) if args.variant else None
         if variant and variant not in VARIANTS:
             parser.error(f"unknown variant {args.variant!r}. Choose from {', '.join(VARIANTS)}")
-        rows = [(item, name) for item in dataset("mipnerf360")["scenes"]
-                if selected_dataset in (None, "mipnerf360") and (not scene or item == scene)
-                for name in VARIANTS if not variant or name == variant]
-        datasets = {"mipnerf360"}
+        rows = [(name, item) for name in read_json("configs/ablations.json")["scope"]
+                if (not selected_dataset or name == selected_dataset)
+                and (not scene or scene in dataset(name)["scenes"])
+                for item in VARIANTS if not variant or item == variant]
+        datasets = {name for name, _ in rows}
     if not rows:
         parser.error("the selection matches no paper rows")
     if args.data_root:
@@ -142,7 +143,7 @@ def main(table: str) -> int:
     output = args.output.expanduser().resolve() if args.output else work / f"{label}.csv"
     results = []
     for first, second in rows:
-        if ix:
+        if performance:
             name, method = first, second
             spec = dataset(name)
             chosen = [scene] if scene else spec["scenes"]
@@ -152,21 +153,28 @@ def main(table: str) -> int:
                 continue
             row = average_row(measured) if not scene else measured[0]
         else:
-            item, variant = first, second
+            name, variant = first, second
             config = VARIANTS[variant]
-            row = reproduce_scene(args, work, "mipnerf360", item, "ours", config, vanilla)
+            chosen = [scene] if scene else dataset(name)["scenes"]
+            measured = [reproduce_scene(args, work, name, item, "ours", config, vanilla)
+                        for item in chosen]
             if args.dry_run:
                 continue
+            if any(result["status"] != "ok" for result in measured):
+                raise SystemExit(f"Cannot aggregate incomplete TABLE VI row {name}/{variant}. Logs are in {work}")
+            row = measured[0] if scene else average_row(measured)
             row["variant"] = variant
+            row["csl"] = row["csl_s"]
         results.append(row)
 
     if not args.dry_run:
-        fields = (("dataset", "scene", "method", *METRICS) if ix
-                  else ("scene", "variant", *XII_METRICS)) + ("status", "notes")
+        metrics = METRICS if performance else VI_METRICS
+        fields = (("dataset", "scene", "method", *METRICS, "status", "notes") if performance
+                  else ("dataset", "variant", *VI_METRICS))
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
-            writer.writerows(map(format_csv_row, results))
+            writer.writerows(format_csv_row(row, metrics) for row in results)
         print(f"{output} ({len(results)} rows)")
     return 0

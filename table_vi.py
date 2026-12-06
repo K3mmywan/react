@@ -2,4 +2,4 @@
 from artifactlib.paper_tables import main
 
 if __name__ == "__main__":
-    raise SystemExit(main("xii"))
+    raise SystemExit(main("vi"))

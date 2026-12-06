@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""REACT offline compiler used by the TABLE IX and TABLE XII."""
+"""REACT offline compiler used by the TABLE IV and TABLE VI."""
 from __future__ import annotations
 
 import argparse
@@ -33,6 +33,8 @@ def main() -> None:
     ply = (args.source_ply or args.source_model / "point_cloud/iteration_30000/point_cloud.ply").resolve()
     if not ply.is_file(): raise FileNotFoundError(ply)
     env = os.environ.copy(); env["PYTHONPATH"] = os.pathsep.join((str(codec), str(gs), str(gs / "submodules/diff-gaussian-rasterization"), env.get("PYTHONPATH", "")))
+    env.setdefault("REACT_PYTHON", str(python))
+    env.setdefault("REACT_APPENC", str(codec / "video_codec_build/AppEncode/AppEncCuda/AppEncCuda"))
     log = output / "logs/offline.log"
 
     if args.configuration in {"paper_10pct", "react"}:

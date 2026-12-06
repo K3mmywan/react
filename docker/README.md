@@ -11,6 +11,9 @@ export AE_IMAGE=cjtkemmy/react:latest
 ./docker/run.sh
 ```
 
+Use an image built from the nine-row TABLE VI revision. You can select
+a locally rebuilt image through `AE_IMAGE`.
+
 The launcher uses Docker with the
 NVIDIA Container Toolkit. It exposes GPU 0 by default, mounts the host
 `runs/` directory for output, and mounts `datasets/data/` for dataset downloads.
@@ -19,7 +22,8 @@ folders, `AE_GPU` to choose a different GPU, or `AE_DOCKER_SUDO=1` when
 Docker requires sudo. In that case use `sudo docker pull` as well.
 
 ```bash
-ARTIFACT_DATA_ROOT=/path/to/scenes ./docker/run.sh python table_xii.py --scene bonsai --variant texture_only
+ARTIFACT_DATA_ROOT=/path/to/scenes ./docker/run.sh python table_vi.py \
+  --dataset mipnerf360 --variant texture_only
 ```
 
 See the [artifact evaluation guide](../ARTIFACT_EVALUATION.md) for hardware

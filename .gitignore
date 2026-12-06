@@ -4,8 +4,8 @@ backups/
 runs/
 /20261113/
 /tmp/
-/ref_ix.csv
-/ref_xii.csv
+/ref_iv.csv
+/ref_vi.csv
 
 # Local paper and appendix files
 *.pdf

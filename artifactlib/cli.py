@@ -239,8 +239,8 @@ def cmd_table(args: argparse.Namespace) -> int:
 
 def cmd_ablation(args: argparse.Namespace) -> int:
     spec = dataset(args.dataset)
-    if spec["name"] != "mipnerf360":
-        raise SystemExit("TABLE XII ablation scope is Mip-NeRF 360")
+    if spec["name"] not in read_json("configs/ablations.json")["scope"]:
+        raise SystemExit(f"{spec['name']} is outside the TABLE VI ablation scope")
     for action in ("train", "evaluate"):
         run_method(args, action)
     if not args.dry_run:
@@ -287,7 +287,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_table.set_defaults(function=cmd_run)
     ablation = sub.add_parser("ablation")
     add_common(ablation, include_method=False)
-    ablation.add_argument("--configuration", required=True, choices=("video_only", "texture_bc7", "react"))
+    ablation.add_argument("--configuration", required=True, choices=("video_only", "texture_bc1", "react"))
     ablation.add_argument("--repeats", type=int, default=3)
     ablation.set_defaults(method="ours", function=cmd_ablation)
     table = sub.add_parser("table")

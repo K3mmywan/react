@@ -50,8 +50,14 @@ def main() -> int:
     for method in METHODS:
         if method not in methods or not methods[method]["small"]:
             errors.append(f"small-table method missing/disabled: {method}")
-    ix_rows = {(dataset, method) for dataset in SMALL_DATASETS for method in METHODS}
-    xii_rows = {(scene, variant) for scene in datasets["mipnerf360"]["scenes"]
+    iv_rows = {(dataset, method) for dataset in SMALL_DATASETS for method in METHODS}
+    ablations = load("configs/ablations.json")
+    scope = ablations["scope"]
+    if len(scope) != len(SMALL_DATASETS) or set(scope) != set(SMALL_DATASETS):
+        errors.append(f"unexpected TABLE VI dataset scope: {scope}")
+    if not {"video_only", "texture_bc1", "react"} <= ablations["configs"].keys():
+        errors.append("TABLE VI requires Video-only, Texture-only (BC1), and REACT configurations")
+    vi_rows = {(name, variant) for name in scope
                 for variant in ("video_only", "texture_only", "react")}
     fixed = load("configs/fcgs_c3dgs_fixed.json")
     for label, values in (("FCGS", fixed["fcgs"]), ("C3DGS", fixed["c3dgs"])):
@@ -114,7 +120,7 @@ def main() -> int:
         print("Artifact validation FAILED", file=sys.stderr)
         print("\n".join(f"- {item}" for item in errors), file=sys.stderr)
         return 1
-    print(f"Artifact validation OK: {len(json_files)} JSON files, {len(ix_rows)} TABLE IX rows, {len(xii_rows)} TABLE XII rows")
+    print(f"Artifact validation OK: {len(json_files)} JSON files, {len(iv_rows)} TABLE IV rows, {len(vi_rows)} TABLE VI rows")
     return 0
 
 

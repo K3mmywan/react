@@ -7,7 +7,8 @@ usage() {
     cat <<'HELP'
 Usage: ./reproduce_all.sh [--dry-run]
 
-Reproduce TABLE IX and TABLE XII using the bundled environment and checkpoints.
+Reproduce TABLE IV and TABLE VI using the bundled environment and checkpoints.
+The full run writes 21 TABLE IV rows and 9 TABLE VI dataset/variant rows.
 Set ARTIFACT_DATA_ROOT to reuse a shared dataset directory, or set a separate
 ARTIFACT_DATA_<DATASET_ID> variable for each dataset. Missing datasets are downloaded.
 Results and logs are written to a new directory under runs/.
@@ -36,8 +37,8 @@ for dataset in tanksandtemples deepblending mipnerf360; do
 done
 
 if "$dry_run"; then
-    python table_ix.py --dry-run
-    python table_xii.py --dry-run
+    python table_iv.py --dry-run
+    python table_vi.py --dry-run
     exit 0
 fi
 
@@ -77,6 +78,6 @@ prepare() {
 }
 
 prepare 2>&1 | tee "$output/setup.log"
-python -u table_ix.py --output "$output/table_ix.csv" 2>&1 | tee "$output/table_ix.log"
-python -u table_xii.py --output "$output/table_xii.csv" 2>&1 | tee "$output/table_xii.log"
-printf 'TABLE IX: %s\nTABLE XII: %s\n' "$output/table_ix.csv" "$output/table_xii.csv"
+python -u table_iv.py --output "$output/table_iv.csv" 2>&1 | tee "$output/table_iv.log"
+python -u table_vi.py --output "$output/table_vi.csv" 2>&1 | tee "$output/table_vi.log"
+printf 'TABLE IV: %s\nTABLE VI: %s\n' "$output/table_iv.csv" "$output/table_vi.csv"

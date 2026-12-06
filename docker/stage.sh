@@ -26,7 +26,7 @@ copy_tree() {
 filters=(--exclude=.git --exclude=__pycache__ --exclude='*.pyc' --exclude='*.log')
 app="$context/project"
 mkdir -p "$app" "$context/vgg" "$context/toolkits"
-cp artifact.py table_ix.py table_xii.py reproduce_all.sh README.md ARTIFACT_EVALUATION.md MANIFEST.md "$app/"
+cp artifact.py table_iv.py table_vi.py reproduce_all.sh README.md ARTIFACT_EVALUATION.md MANIFEST.md "$app/"
 mkdir -p "$app/docker"
 cp docker/README.md docker/run.sh "$app/docker/"
 for dir in artifactlib configs datasets environment methods ours tools; do
@@ -38,7 +38,7 @@ cp third_party/{README.md,repos.lock.json} "$app/third_party/"
 copy_tree "$root/third_party/patches" "$app/third_party/patches"
 cp checkpoints/{README.md,install_pretrained.py} "$app/checkpoints/"
 
-echo "Staging the TABLE IX and TABLE XII checkpoint packages"
+echo "Staging the TABLE IV and TABLE VI checkpoint packages"
 mapfile -t scenes < <(python3 -c 'import json; print(*(s for d in json.load(open("configs/datasets.json"))["datasets"].values() for s in d["scenes"]), sep="\n")')
 test "${#scenes[@]}" -gt 0
 for method in vanilla_3dgs lightgaussian rdo_gaussian compact3dgs fcgs c3dgs react_unpruned react_pruned; do
@@ -46,8 +46,13 @@ for method in vanilla_3dgs lightgaussian rdo_gaussian compact3dgs fcgs c3dgs rea
         copy_tree "$root/checkpoints/$method/$scene" "$app/checkpoints/$method/$scene" "${filters[@]}"
     done
 done
-for variant in video_only texture_bc7; do
-    copy_tree "$root/checkpoints/ours/ablations/$variant" "$app/checkpoints/ours/ablations/$variant" "${filters[@]}"
+for variant in video_only texture_bc1; do
+    for scene in "${scenes[@]}"; do
+        source="$root/checkpoints/ours/ablations/$variant/$scene"
+        if [[ -d "$source" ]]; then
+            copy_tree "$source" "$app/checkpoints/ours/ablations/$variant/$scene" "${filters[@]}"
+        fi
+    done
 done
 
 echo "Staging the method checkouts and compiled codecs"

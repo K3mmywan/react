@@ -1,6 +1,6 @@
 {
   "schema": "react.hpca.ablations.v1",
-  "scope": ["mipnerf360"],
+  "scope": ["tanksandtemples", "deepblending", "mipnerf360"],
   "configs": {
     "video_only": {
       "xyz": "fp16",
